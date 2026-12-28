@@ -1,7 +1,7 @@
 {
   "solvitaire_exe_path": "D:\\Solvitaire_v5.2.0\\solvitairec.exe",
   "working_dir": null,
-  "results_dir": "D:\\source\\results",
+  "results_dir": "D:\\source\\solvitaire-auto\\results",
   "startup_timeout": 30.0,
   "command_timeout": 30.0,
   "wait_timeout": 3600.0,
