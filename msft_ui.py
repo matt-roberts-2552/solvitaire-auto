@@ -1,0 +1,864 @@
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from datetime import date, datetime
+from enum import Enum
+from typing import Any, Callable, Iterator
+
+from pywinauto import Desktop
+
+from objective_parser import clean_ui_text, parse_score_progress
+
+DEFAULT_WINDOW_TITLE = "solitaire"
+
+_CELL_ID_RE = re.compile(r"^cell_(\d+)_(\d+)_4$")
+_DAILY_BUTTON_ID_RE = re.compile(r"^challenge_button_(\d+)_4$")
+_EVENT_TILE_ID_RE = re.compile(r"^challenge_tile_(\d+)$")
+_PROGRESS_RATIO_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+_EVENT_COMPLETE_RE = re.compile(r"Challenges Completed:\s*(\d+)\s+of\s+(\d+)", re.IGNORECASE)
+_EVENT_CHALLENGE_NUM_RE = re.compile(r"^Challenge\s+#(\d+)$", re.IGNORECASE)
+_TILE_NAME_RE = re.compile(
+    r"^(Klondike|Spider|FreeCell|Pyramid|TriPeaks)\s+"
+    r"(.+?),\s*"
+    r"([A-Za-z]+)\s+difficulty,\s*"
+    r"(already completed|not completed)",
+    re.IGNORECASE,
+)
+
+
+class SolitaireUIError(RuntimeError):
+    """Raised when an expected Solitaire UI element or screen state is missing."""
+
+
+class ScreenState(str, Enum):
+    LEVEL_UP = "LEVEL_UP"
+    WIN_SCREEN = "WIN_SCREEN"
+    CHALLENGE_OBJECTIVE = "CHALLENGE_OBJECTIVE"
+    EVENT_CHALLENGE_LIST = "EVENT_CHALLENGE_LIST"
+    DAILY_CALENDAR = "DAILY_CALENDAR"
+    DAILY_DAY = "DAILY_DAY"
+    EVENTS_HUB = "EVENTS_HUB"
+    IN_GAME = "IN_GAME"
+    UNKNOWN = "UNKNOWN"
+
+
+@dataclass(frozen=True)
+class CalendarDay:
+    day: int
+    row: int
+    col: int
+    auto_id: str
+    cell_date: date
+    completed: int
+    total: int
+    is_future: bool
+    is_completed: bool
+    element: Any
+
+
+@dataclass(frozen=True)
+class ChallengeTile:
+    index: int
+    auto_id: str
+    raw_name: str
+    game_mode: str
+    challenge_type: str
+    difficulty: str
+    is_completed: bool
+    label_number: int | None
+    element: Any
+
+
+@dataclass(frozen=True)
+class ChallengeObjectiveInfo:
+    game_mode: str
+    goal_text: str
+    difficulty: str | None
+    rewards: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GameHudInfo:
+    objective_label: str
+    score_text: str
+    difficulty: str
+    xp_text: str
+    score_current: int | None
+    score_target: int | None
+
+
+@dataclass(frozen=True)
+class EventHubInfo:
+    title: str
+    timer_text: str
+    completed: int | None
+    total: int | None
+    current_challenge_num: int | None
+
+
+@dataclass(frozen=True)
+class WinScreenInfo:
+    title: str
+    goal_text: str
+    level_number: int | None
+    stats: dict[str, str]
+    has_continue_button: bool
+    has_skip_prompt: bool
+
+
+def _safe_attr(obj: Any, attr: str) -> str:
+    try:
+        value = getattr(obj, attr, "")
+        return "" if value is None else str(value)
+    except Exception:
+        return ""
+
+
+def _safe_name(ctrl: Any) -> str:
+    return _safe_attr(ctrl.element_info, "name")
+
+
+def _safe_auto_id(ctrl: Any) -> str:
+    return _safe_attr(ctrl.element_info, "automation_id")
+
+
+def _safe_class(ctrl: Any) -> str:
+    return _safe_attr(ctrl.element_info, "class_name")
+
+
+def _safe_enabled(ctrl: Any) -> bool:
+    try:
+        return bool(ctrl.is_enabled())
+    except Exception:
+        return False
+
+
+def _get_runtime_id(ctrl: Any) -> tuple[int, ...] | None:
+    try:
+        rid = ctrl.element_info.runtime_id
+        if rid is not None:
+            return tuple(int(item) for item in rid)
+    except Exception:
+        return None
+    return None
+
+
+def _iter_elements(
+    root: Any,
+    *,
+    max_depth: int = 12,
+    skip_webview: bool = True,
+) -> Iterator[Any]:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    visited: set[tuple[int, ...]] = set()
+
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            continue
+        if skip_webview and _safe_class(node) == "Chrome_WidgetWin_1":
+            continue
+
+        rid = _get_runtime_id(node)
+        if rid is not None:
+            if rid in visited:
+                continue
+            visited.add(rid)
+
+        yield node
+        if depth == max_depth:
+            continue
+        try:
+            children = node.children()
+        except Exception:
+            continue
+        for child in reversed(children):
+            stack.append((child, depth + 1))
+
+
+def _find_first(
+    root: Any,
+    predicate: Callable[[Any], bool],
+    *,
+    max_depth: int = 10,
+) -> Any | None:
+    for node in _iter_elements(root, max_depth=max_depth, skip_webview=True):
+        if predicate(node):
+            return node
+    return None
+
+
+def _find_all(
+    root: Any,
+    predicate: Callable[[Any], bool],
+    *,
+    max_depth: int = 10,
+) -> list[Any]:
+    return [
+        node
+        for node in _iter_elements(root, max_depth=max_depth, skip_webview=True)
+        if predicate(node)
+    ]
+
+
+def _find_by_auto_id(root: Any, auto_id: str, *, max_depth: int = 10) -> Any | None:
+    return _find_first(root, lambda node: _safe_auto_id(node) == auto_id, max_depth=max_depth)
+
+
+def _find_all_by_auto_id(root: Any, auto_id: str, *, max_depth: int = 10) -> list[Any]:
+    return _find_all(root, lambda node: _safe_auto_id(node) == auto_id, max_depth=max_depth)
+
+
+def _invoke_element(ctrl: Any, label: str) -> None:
+    if not _safe_enabled(ctrl):
+        raise SolitaireUIError(f"Control {label!r} is disabled and cannot be invoked.")
+    try:
+        iface = ctrl.iface_invoke
+    except Exception:
+        iface = None
+
+    if iface is not None:
+        iface.Invoke()
+        return
+
+    try:
+        ctrl.invoke()
+    except Exception as exc:
+        raise SolitaireUIError(f"Control {label!r} does not support UIA Invoke.") from exc
+
+
+def _parse_challenge_tile_name(raw_name: str) -> tuple[str, str, str, bool]:
+    cleaned = clean_ui_text(raw_name)
+    match = _TILE_NAME_RE.match(cleaned)
+    if not match:
+        return "", "", "", ("already completed" in cleaned.lower())
+    game_mode = match.group(1)
+    challenge_type = match.group(2).strip()
+    difficulty = match.group(3).strip()
+    is_completed = match.group(4).lower() == "already completed"
+    return game_mode, challenge_type, difficulty, is_completed
+
+
+def _parse_calendar_month_year(raw_text: str) -> tuple[int, int]:
+    cleaned = clean_ui_text(raw_text)
+    try:
+        parsed = datetime.strptime(cleaned, "%B %Y")
+    except ValueError as exc:
+        raise SolitaireUIError(f"Could not parse calendar month/year from {raw_text!r}.") from exc
+    return parsed.year, parsed.month
+
+
+def _build_calendar_day(
+    btn: Any,
+    year: int,
+    month: int,
+    today: date,
+) -> CalendarDay | None:
+    auto_id = _safe_auto_id(btn)
+    id_match = _CELL_ID_RE.match(auto_id)
+    if not id_match:
+        return None
+    row, col = int(id_match.group(1)), int(id_match.group(2))
+
+    day_node = _find_by_auto_id(btn, "day", max_depth=2)
+    day_raw = clean_ui_text(_safe_name(day_node)) if day_node is not None else ""
+    if not day_raw.isdigit():
+        name_head = clean_ui_text(_safe_name(btn)).split(",", 1)[0].strip()
+        if not name_head.isdigit():
+            return None
+        day_num = int(name_head)
+    else:
+        day_num = int(day_raw)
+
+    cell_date = date(year, month, day_num)
+    if cell_date > today:
+        return CalendarDay(
+            day=day_num,
+            row=row,
+            col=col,
+            auto_id=auto_id,
+            cell_date=cell_date,
+            completed=0,
+            total=5,
+            is_future=True,
+            is_completed=False,
+            element=btn,
+        )
+
+    progress_node = _find_by_auto_id(btn, "progressText", max_depth=2)
+    progress_raw = clean_ui_text(_safe_name(progress_node)) if progress_node is not None else ""
+    ratio_match = _PROGRESS_RATIO_RE.search(progress_raw)
+    if ratio_match:
+        completed, total = int(ratio_match.group(1)), int(ratio_match.group(2))
+        is_completed = completed >= total
+    else:
+        # Past/today cells omit progressText only once all 5 challenges are complete.
+        completed, total, is_completed = 5, 5, True
+
+    return CalendarDay(
+        day=day_num,
+        row=row,
+        col=col,
+        auto_id=auto_id,
+        cell_date=cell_date,
+        completed=completed,
+        total=total,
+        is_future=False,
+        is_completed=is_completed,
+        element=btn,
+    )
+
+
+def _has_dealt_cards(core: Any) -> bool:
+    for node in _iter_elements(core, max_depth=6, skip_webview=True):
+        auto_id = _safe_auto_id(node)
+        if auto_id.startswith("Card_"):
+            return True
+        if auto_id.startswith(("Pile_Tableau_", "Pile_Stock_", "Pile_Waste_")):
+            name = clean_ui_text(_safe_name(node)).lower()
+            if name and "empty" not in name:
+                return True
+    return False
+
+
+class SolitaireUI:
+    """Object-based UI Automation controller for Microsoft Solitaire Collection."""
+
+    def __init__(self, window_title: str = DEFAULT_WINDOW_TITLE) -> None:
+        self.window_title = window_title
+        self._desktop = Desktop(backend="uia")
+
+    def find_window(self) -> Any:
+        needle = self.window_title.strip().lower()
+        for win in self._desktop.windows(visible_only=True):
+            try:
+                title = win.window_text() or ""
+            except Exception:
+                continue
+            if needle in title.lower():
+                return win
+        raise SolitaireUIError(f"Window matching {self.window_title!r} not found.")
+
+    def focus(self) -> None:
+        win = self.find_window()
+        try:
+            win.set_focus()
+        except Exception:
+            pass
+
+    def core_window(self) -> Any:
+        win = self.find_window()
+        try:
+            for child in win.children():
+                if _safe_class(child) == "Windows.UI.Core.CoreWindow":
+                    return child
+        except Exception:
+            pass
+        return win
+
+    def wait_until(
+        self,
+        condition: Callable[[], Any],
+        *,
+        timeout: float = 15.0,
+        poll_interval: float = 0.25,
+        description: str = "UI condition",
+    ) -> Any:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = condition()
+            if result:
+                return result
+            time.sleep(poll_interval)
+        raise SolitaireUIError(f"Timed out after {timeout:.1f}s waiting for {description}.")
+
+    def detect_screen(self) -> ScreenState:
+        core = self.core_window()
+
+        # Priority order handles overlays sitting above active underlying screens.
+        if _find_by_auto_id(core, "anim_wrapper_1", max_depth=2) is not None:
+            return ScreenState.LEVEL_UP
+
+        title_node = _find_by_auto_id(core, "title_text", max_depth=2)
+        if title_node is not None and "challenge complete" in clean_ui_text(_safe_name(title_node)).lower():
+            return ScreenState.WIN_SCREEN
+
+        if _find_by_auto_id(core, "popup_0", max_depth=2) is not None:
+            return ScreenState.CHALLENGE_OBJECTIVE
+
+        if _find_by_auto_id(core, "content_layout_selector_0", max_depth=2) is not None:
+            return ScreenState.EVENT_CHALLENGE_LIST
+
+        dc_tabs = _find_by_auto_id(core, "DC_tabs_2", max_depth=2)
+        if dc_tabs is not None:
+            if _find_by_auto_id(dc_tabs, "button_today", max_depth=3) is not None:
+                return ScreenState.DAILY_CALENDAR
+            if _find_by_auto_id(dc_tabs, "challenge_button_1_4", max_depth=4) is not None:
+                return ScreenState.DAILY_DAY
+            return ScreenState.DAILY_CALENDAR
+
+        if _find_by_auto_id(core, "button_show_challenges_7", max_depth=2) is not None:
+            return ScreenState.EVENTS_HUB
+
+        if _find_by_auto_id(core, "titleBarContent", max_depth=2) is not None and (
+            _find_by_auto_id(core, "content_buttons", max_depth=2) is not None
+            or _find_by_auto_id(core, "Group_Tableau", max_depth=2) is not None
+            or _find_by_auto_id(core, "Group_Stock", max_depth=2) is not None
+        ):
+            return ScreenState.IN_GAME
+
+        return ScreenState.UNKNOWN
+
+    # --- Daily Challenges Hub & Calendar ---
+
+    def open_calendar_tab(self, *, timeout: float = 10.0) -> None:
+        core = self.core_window()
+        tab = _find_by_auto_id(core, "tab_2_4", max_depth=4)
+        if tab is None:
+            raise SolitaireUIError("Calendar tab (tab_2_4) not found.")
+        _invoke_element(tab, "Calendar tab")
+        self.wait_until(
+            lambda: self.detect_screen() == ScreenState.DAILY_CALENDAR,
+            timeout=timeout,
+            description="Daily Challenges Calendar view",
+        )
+
+    def read_calendar_month_year(self) -> tuple[int, int]:
+        core = self.core_window()
+        date_node = _find_by_auto_id(core, "date", max_depth=5)
+        if date_node is None:
+            raise SolitaireUIError("Calendar header (AutoId='date') not found.")
+        return _parse_calendar_month_year(_safe_name(date_node))
+
+    def read_calendar_days(self, *, today: date | None = None) -> list[CalendarDay]:
+        reference_today = date.today() if today is None else today
+        core = self.core_window()
+        content = _find_by_auto_id(core, "content_tab_content_3", max_depth=4)
+        if content is None:
+            raise SolitaireUIError("Calendar content panel (content_tab_content_3) not found.")
+        year, month = self.read_calendar_month_year()
+
+        days: list[CalendarDay] = []
+        for node in _find_all(
+            content,
+            lambda n: bool(_CELL_ID_RE.match(_safe_auto_id(n))),
+            max_depth=3,
+        ):
+            parsed = _build_calendar_day(node, year, month, reference_today)
+            if parsed is not None:
+                days.append(parsed)
+        days.sort(key=lambda item: item.day)
+        return days
+
+    def navigate_calendar_month(self, direction: str, *, timeout: float = 10.0) -> tuple[int, int]:
+        if direction not in {"prev", "next"}:
+            raise ValueError("direction must be 'prev' or 'next'.")
+        auto_id = "button_left_1" if direction == "prev" else "button_right_1"
+        before = self.read_calendar_month_year()
+        btn = _find_by_auto_id(self.core_window(), auto_id, max_depth=5)
+        if btn is None:
+            raise SolitaireUIError(f"Calendar navigation button ({auto_id}) not found.")
+        _invoke_element(btn, auto_id)
+
+        def _month_changed() -> tuple[int, int] | None:
+            current = self.read_calendar_month_year()
+            return current if current != before else None
+
+        return self.wait_until(
+            _month_changed,
+            timeout=timeout,
+            description=f"calendar month change ({direction})",
+        )
+
+    def select_calendar_day(self, day_num: int, *, timeout: float = 10.0) -> None:
+        days = self.read_calendar_days()
+        target = next((item for item in days if item.day == day_num), None)
+        if target is None:
+            raise SolitaireUIError(f"Calendar day {day_num} not found in current month view.")
+        _invoke_element(target.element, target.auto_id)
+        self.wait_until(
+            lambda: self.detect_screen() == ScreenState.DAILY_DAY,
+            timeout=timeout,
+            description=f"Daily Challenges view for day {day_num}",
+        )
+
+    def read_daily_challenges(self) -> list[ChallengeTile]:
+        core = self.core_window()
+        content = _find_by_auto_id(core, "content_tab_content_3", max_depth=4)
+        if content is None:
+            raise SolitaireUIError("Daily challenge panel (content_tab_content_3) not found.")
+
+        tiles: list[ChallengeTile] = []
+        for node in _find_all(
+            content,
+            lambda n: bool(_DAILY_BUTTON_ID_RE.match(_safe_auto_id(n))),
+            max_depth=3,
+        ):
+            auto_id = _safe_auto_id(node)
+            match = _DAILY_BUTTON_ID_RE.match(auto_id)
+            assert match is not None
+            index = int(match.group(1))
+            raw_name = _safe_name(node)
+            game_mode, challenge_type, difficulty, is_completed = _parse_challenge_tile_name(
+                raw_name
+            )
+            tiles.append(
+                ChallengeTile(
+                    index=index,
+                    auto_id=auto_id,
+                    raw_name=raw_name,
+                    game_mode=game_mode,
+                    challenge_type=challenge_type,
+                    difficulty=difficulty,
+                    is_completed=is_completed,
+                    label_number=index,
+                    element=node,
+                )
+            )
+        tiles.sort(key=lambda item: item.index)
+        return tiles
+
+    def open_daily_challenge(self, index: int, *, timeout: float = 10.0) -> ChallengeObjectiveInfo:
+        tiles = self.read_daily_challenges()
+        target = next((item for item in tiles if item.index == index), None)
+        if target is None:
+            raise SolitaireUIError(f"Daily challenge tile #{index} not found.")
+        _invoke_element(target.element, target.auto_id)
+        self.wait_until(
+            lambda: self.detect_screen() == ScreenState.CHALLENGE_OBJECTIVE,
+            timeout=timeout,
+            description=f"Challenge Objective popup for tile #{index}",
+        )
+        return self.read_challenge_objective()
+
+    # --- Challenge Objective Popup & Active Game ---
+
+    def read_challenge_objective(self) -> ChallengeObjectiveInfo:
+        popup = _find_by_auto_id(self.core_window(), "popup_0", max_depth=3)
+        if popup is None:
+            raise SolitaireUIError("Challenge Objective popup (popup_0) not found.")
+
+        game_node = _find_by_auto_id(popup, "text_game_mode", max_depth=3)
+        goal_node = _find_by_auto_id(popup, "text_goal", max_depth=3)
+        if goal_node is None:
+            raise SolitaireUIError("Challenge goal text (text_goal) not found in popup_0.")
+
+        game_mode = clean_ui_text(_safe_name(game_node)) if game_node is not None else ""
+        goal_text = clean_ui_text(_safe_name(goal_node))
+
+        texts = [
+            clean_ui_text(_safe_name(node))
+            for node in _find_all_by_auto_id(popup, "text", max_depth=3)
+        ]
+        difficulty: str | None = None
+        rewards: list[str] = []
+        for idx, value in enumerate(texts):
+            if value.lower().startswith("difficulty") and idx + 1 < len(texts):
+                difficulty = texts[idx + 1]
+            elif value.lower().startswith("reward"):
+                rewards.extend(item for item in texts[idx + 1 :] if item)
+                break
+
+        return ChallengeObjectiveInfo(
+            game_mode=game_mode,
+            goal_text=goal_text,
+            difficulty=difficulty,
+            rewards=tuple(rewards),
+        )
+
+    def click_objective_play(self, *, timeout: float = 15.0) -> None:
+        popup = _find_by_auto_id(self.core_window(), "popup_0", max_depth=3)
+        if popup is None:
+            raise SolitaireUIError("Challenge Objective popup (popup_0) not found.")
+        play_btn = _find_by_auto_id(popup, "button_1", max_depth=3)
+        if play_btn is None:
+            raise SolitaireUIError("Play button (button_1) not found in popup_0.")
+        _invoke_element(play_btn, "Play (popup_0)")
+        self.wait_for_board_dealt(timeout=timeout)
+
+    def click_objective_cancel(self, *, timeout: float = 10.0) -> None:
+        popup = _find_by_auto_id(self.core_window(), "popup_0", max_depth=3)
+        if popup is None:
+            raise SolitaireUIError("Challenge Objective popup (popup_0) not found.")
+        cancel_btn = _find_by_auto_id(popup, "button_2", max_depth=3)
+        if cancel_btn is None:
+            raise SolitaireUIError("Cancel button (button_2) not found in popup_0.")
+        _invoke_element(cancel_btn, "Cancel (popup_0)")
+        self.wait_until(
+            lambda: _find_by_auto_id(self.core_window(), "popup_0", max_depth=3) is None,
+            timeout=timeout,
+            description="Challenge Objective popup to close",
+        )
+
+    def wait_for_board_dealt(self, *, timeout: float = 15.0) -> None:
+        def _ready() -> bool:
+            if self.detect_screen() != ScreenState.IN_GAME:
+                return False
+            core = self.core_window()
+            return (
+                _find_by_auto_id(core, "content_buttons", max_depth=2) is not None
+                and _has_dealt_cards(core)
+            )
+
+        self.wait_until(_ready, timeout=timeout, description="dealt puzzle board")
+
+    def read_game_hud(self) -> GameHudInfo:
+        bar = _find_by_auto_id(self.core_window(), "titleBarContent", max_depth=3)
+        if bar is None:
+            raise SolitaireUIError("In-game title bar (titleBarContent) not found.")
+
+        def _text_of(auto_id: str) -> str:
+            node = _find_by_auto_id(bar, auto_id, max_depth=3)
+            return clean_ui_text(_safe_name(node)) if node is not None else ""
+
+        score_text = _text_of("txt_score")
+        parsed_score = parse_score_progress(score_text)
+        current, target = parsed_score if parsed_score is not None else (None, None)
+
+        return GameHudInfo(
+            objective_label=_text_of("txt_long"),
+            score_text=score_text,
+            difficulty=_text_of("txt_game_difficulty"),
+            xp_text=_text_of("txt_xp_amount_1"),
+            score_current=current,
+            score_target=target,
+        )
+
+    # --- Events Hub & Challenge Picker ---
+
+    def read_event_hub(self) -> EventHubInfo:
+        core = self.core_window()
+        title_node = _find_by_auto_id(core, "text_event_title", max_depth=3)
+        timer_node = _find_by_auto_id(core, "timer_text", max_depth=3)
+        comp_node = _find_by_auto_id(core, "challenge_complete_text", max_depth=3)
+
+        completed: int | None = None
+        total: int | None = None
+        if comp_node is not None:
+            match = _EVENT_COMPLETE_RE.search(clean_ui_text(_safe_name(comp_node)))
+            if match:
+                completed, total = int(match.group(1)), int(match.group(2))
+
+        current_num: int | None = None
+        for node in _find_all_by_auto_id(core, "challenge_title_text", max_depth=3):
+            match = _EVENT_CHALLENGE_NUM_RE.match(clean_ui_text(_safe_name(node)))
+            if match:
+                current_num = int(match.group(1))
+                break
+
+        return EventHubInfo(
+            title=clean_ui_text(_safe_name(title_node)) if title_node is not None else "",
+            timer_text=clean_ui_text(_safe_name(timer_node)) if timer_node is not None else "",
+            completed=completed,
+            total=total,
+            current_challenge_num=current_num,
+        )
+
+    def open_event_challenge_list(self, *, timeout: float = 10.0) -> None:
+        btn = _find_by_auto_id(self.core_window(), "button_show_challenges_7", max_depth=3)
+        if btn is None:
+            raise SolitaireUIError("Events Challenges button (button_show_challenges_7) not found.")
+        _invoke_element(btn, "Challenges (Events hub)")
+        self.wait_until(
+            lambda: self.detect_screen() == ScreenState.EVENT_CHALLENGE_LIST,
+            timeout=timeout,
+            description="Event 'Choose a challenge' modal",
+        )
+
+    def read_event_challenges(self) -> list[ChallengeTile]:
+        modal = _find_by_auto_id(self.core_window(), "content_layout_selector_0", max_depth=3)
+        if modal is None:
+            raise SolitaireUIError("Event challenge modal (content_layout_selector_0) not found.")
+
+        tiles: list[ChallengeTile] = []
+        for node in _find_all(
+            modal,
+            lambda n: bool(_EVENT_TILE_ID_RE.match(_safe_auto_id(n))),
+            max_depth=4,
+        ):
+            auto_id = _safe_auto_id(node)
+            match = _EVENT_TILE_ID_RE.match(auto_id)
+            assert match is not None
+            index = int(match.group(1))
+            raw_name = _safe_name(node)
+            game_mode, challenge_type, difficulty, is_completed = _parse_challenge_tile_name(
+                raw_name
+            )
+            num_node = _find_by_auto_id(node, "txt", max_depth=2)
+            num_raw = clean_ui_text(_safe_name(num_node)) if num_node is not None else ""
+            label_number = int(num_raw) if num_raw.isdigit() else index + 1
+            tiles.append(
+                ChallengeTile(
+                    index=index,
+                    auto_id=auto_id,
+                    raw_name=raw_name,
+                    game_mode=game_mode,
+                    challenge_type=challenge_type,
+                    difficulty=difficulty,
+                    is_completed=is_completed,
+                    label_number=label_number,
+                    element=node,
+                )
+            )
+        tiles.sort(key=lambda item: item.label_number or item.index)
+        return tiles
+
+    def select_event_challenge(self, challenge_number: int, *, timeout: float = 10.0) -> ScreenState:
+        tiles = self.read_event_challenges()
+        target = next((item for item in tiles if item.label_number == challenge_number), None)
+        if target is None:
+            raise SolitaireUIError(f"Event challenge #{challenge_number} not found.")
+        _invoke_element(target.element, target.auto_id)
+        return self.wait_until(
+            lambda: (
+                state
+                if (state := self.detect_screen()) != ScreenState.EVENT_CHALLENGE_LIST
+                else None
+            ),
+            timeout=timeout,
+            description=f"transition after selecting Event challenge #{challenge_number}",
+        )
+
+    def close_event_challenge_list(self, *, timeout: float = 10.0) -> None:
+        modal = _find_by_auto_id(self.core_window(), "content_layout_selector_0", max_depth=3)
+        if modal is None:
+            return
+        close_btn = _find_by_auto_id(modal, "button_close_2", max_depth=3)
+        if close_btn is None:
+            raise SolitaireUIError("Close button (button_close_2) not found in event modal.")
+        _invoke_element(close_btn, "Close (event modal)")
+        self.wait_until(
+            lambda: self.detect_screen() != ScreenState.EVENT_CHALLENGE_LIST,
+            timeout=timeout,
+            description="Event modal to close",
+        )
+
+    def click_event_play(self, *, timeout: float = 15.0) -> ScreenState:
+        play_btn = _find_by_auto_id(self.core_window(), "button_play_0", max_depth=3)
+        if play_btn is None:
+            raise SolitaireUIError("Event PLAY! button (button_play_0) not found.")
+        _invoke_element(play_btn, "PLAY! (Events hub)")
+        return self.wait_until(
+            lambda: (
+                state
+                if (state := self.detect_screen())
+                in {ScreenState.CHALLENGE_OBJECTIVE, ScreenState.IN_GAME}
+                else None
+            ),
+            timeout=timeout,
+            description="Challenge Objective popup or dealt board after Event PLAY!",
+        )
+
+    # --- Completion & Level-Up Overlays ---
+
+    def read_win_screen(self) -> WinScreenInfo:
+        core = self.core_window()
+        title_node = _find_by_auto_id(core, "title_text", max_depth=2)
+        goal_node = _find_by_auto_id(core, "goal_text", max_depth=2)
+        level_node = _find_by_auto_id(core, "level_number", max_depth=2)
+        continue_btn = _find_by_auto_id(core, "button_continue", max_depth=2)
+        skip_node = _find_by_auto_id(core, "text_skip", max_depth=2)
+
+        stats: dict[str, str] = {}
+        pending_title: str | None = None
+        try:
+            top_children = core.children()
+        except Exception:
+            top_children = []
+        for child in top_children:
+            aid = _safe_auto_id(child)
+            if aid == "stat_title":
+                pending_title = clean_ui_text(_safe_name(child))
+            elif aid == "stat_value" and pending_title:
+                stats[pending_title] = clean_ui_text(_safe_name(child))
+                pending_title = None
+
+        level_raw = clean_ui_text(_safe_name(level_node)) if level_node is not None else ""
+        return WinScreenInfo(
+            title=clean_ui_text(_safe_name(title_node)) if title_node is not None else "",
+            goal_text=clean_ui_text(_safe_name(goal_node)) if goal_node is not None else "",
+            level_number=int(level_raw) if level_raw.isdigit() else None,
+            stats=stats,
+            has_continue_button=continue_btn is not None and _safe_enabled(continue_btn),
+            has_skip_prompt=skip_node is not None,
+        )
+
+    def dismiss_level_up(self, *, timeout: float = 10.0) -> None:
+        modal = _find_by_auto_id(self.core_window(), "anim_wrapper_1", max_depth=2)
+        if modal is None:
+            return
+        ok_btn = _find_by_auto_id(modal, "button_ok", max_depth=3)
+        if ok_btn is None:
+            raise SolitaireUIError("OK button (button_ok) not found inside LEVEL-UP! modal.")
+        _invoke_element(ok_btn, "OK (LEVEL-UP!)")
+        self.wait_until(
+            lambda: _find_by_auto_id(self.core_window(), "anim_wrapper_1", max_depth=2) is None,
+            timeout=timeout,
+            description="LEVEL-UP! modal to close",
+        )
+
+    def dismiss_win_and_level_up(self, *, timeout: float = 25.0) -> WinScreenInfo:
+        """Handle optional LEVEL-UP! modal, wait for Continue, and return to the hub."""
+        deadline = time.monotonic() + timeout
+        captured: WinScreenInfo | None = None
+
+        while time.monotonic() < deadline:
+            state = self.detect_screen()
+            if state == ScreenState.LEVEL_UP:
+                self.dismiss_level_up(timeout=min(10.0, max(1.0, deadline - time.monotonic())))
+                continue
+            if state == ScreenState.WIN_SCREEN:
+                info = self.read_win_screen()
+                captured = info
+                if info.has_continue_button:
+                    btn = _find_by_auto_id(self.core_window(), "button_continue", max_depth=2)
+                    if btn is not None:
+                        _invoke_element(btn, "Continue (Win Screen)")
+                        self.wait_until(
+                            lambda: self.detect_screen()
+                            not in {ScreenState.WIN_SCREEN, ScreenState.LEVEL_UP},
+                            timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+                            description="return from Win Screen",
+                        )
+                        return captured
+            time.sleep(0.3)
+
+        raise SolitaireUIError(
+            f"Timed out after {timeout:.1f}s waiting to dismiss win/level-up screen."
+        )
+
+
+def main() -> None:
+    ui = SolitaireUI()
+    ui.focus()
+    screen = ui.detect_screen()
+    print(f"Detected screen: {screen.value}")
+
+    if screen == ScreenState.DAILY_CALENDAR:
+        year, month = ui.read_calendar_month_year()
+        days = ui.read_calendar_days()
+        incomplete = [d for d in days if not d.is_future and not d.is_completed]
+        print(f"Calendar: {month}/{year} | {len(days)} cells | {len(incomplete)} incomplete")
+        print(f"Sample incomplete days: {[f'{d.day}({d.completed}/{d.total})' for d in incomplete[:10]]}")
+    elif screen == ScreenState.DAILY_DAY:
+        for tile in ui.read_daily_challenges():
+            print(f"  #{tile.index}: {tile.game_mode} | {tile.challenge_type} | {tile.difficulty} | completed={tile.is_completed}")
+    elif screen == ScreenState.CHALLENGE_OBJECTIVE:
+        print(ui.read_challenge_objective())
+    elif screen == ScreenState.IN_GAME:
+        print(ui.read_game_hud())
+    elif screen == ScreenState.EVENTS_HUB:
+        print(ui.read_event_hub())
+    elif screen == ScreenState.EVENT_CHALLENGE_LIST:
+        tiles = ui.read_event_challenges()
+        incomplete = [t.label_number for t in tiles if not t.is_completed]
+        print(f"Event modal: {len(tiles)} challenges | incomplete={incomplete}")
+    elif screen == ScreenState.WIN_SCREEN:
+        print(ui.read_win_screen())
+
+
+if __name__ == "__main__":
+    main()
+    

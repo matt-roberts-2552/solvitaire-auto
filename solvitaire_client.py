@@ -15,7 +15,11 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 
 PROMPT_PATTERN = re.compile(r"(?:^|\r?\n)API:[ \t]*(?:\r?\n)?$")
 STATUS_PATTERN = re.compile(
-    r"\b(DEALT|SOLVED|EXPOSE|CHOOSEFROM|CONFIRMCARD)\b",
+    r"\b(STARTSOLVE|SOLVING|DEALT|SOLVED|EXPOSE|CHOOSEFROM|CONFIRMCARD)\b",
+    re.IGNORECASE,
+)
+PAUSE_PATTERN = re.compile(
+    r"\bunexpected\s+pause(?:\s+mode\s+(\d+))?\b",
     re.IGNORECASE,
 )
 
@@ -58,11 +62,14 @@ class SolvitaireProcessError(SolvitaireError):
 
 
 class SolvitaireStatus(str, Enum):
+    STARTSOLVE = "STARTSOLVE"
+    SOLVING = "SOLVING"
     DEALT = "DEALT"
     SOLVED = "SOLVED"
     EXPOSE = "EXPOSE"
     CHOOSEFROM = "CHOOSEFROM"
     CONFIRMCARD = "CONFIRMCARD"
+    UNEXPECTED_PAUSE = "UNEXPECTED_PAUSE"
     UNKNOWN = "UNKNOWN"
 
 
@@ -89,6 +96,19 @@ class StatusResult:
     status: SolvitaireStatus
     raw: str
     elapsed_sec: float
+    pause_mode: int | None = None
+
+    @property
+    def is_ready_to_solve(self) -> bool:
+        return self.status == SolvitaireStatus.STARTSOLVE
+
+    @property
+    def is_solving(self) -> bool:
+        return self.status == SolvitaireStatus.SOLVING
+
+    @property
+    def is_paused(self) -> bool:
+        return self.status == SolvitaireStatus.UNEXPECTED_PAUSE
 
 
 def _load_json_object(config_path: Path) -> dict[str, Any]:
@@ -244,11 +264,16 @@ def _strip_prompt(text: str) -> str:
     return PROMPT_PATTERN.sub("", text).strip()
 
 
-def _parse_status(raw: str) -> SolvitaireStatus:
-    match = STATUS_PATTERN.search(raw)
-    if not match:
-        return SolvitaireStatus.UNKNOWN
-    return SolvitaireStatus(match.group(1).upper())
+def _parse_status_result(raw: str) -> tuple[SolvitaireStatus, int | None]:
+    pause_match = PAUSE_PATTERN.search(raw)
+    if pause_match:
+        mode = int(pause_match.group(1)) if pause_match.group(1) is not None else None
+        return SolvitaireStatus.UNEXPECTED_PAUSE, mode
+
+    status_match = STATUS_PATTERN.search(raw)
+    if not status_match:
+        return SolvitaireStatus.UNKNOWN, None
+    return SolvitaireStatus(status_match.group(1).upper()), None
 
 
 def _build_version_command(game: str, variant: int | None) -> str:
@@ -540,6 +565,12 @@ class SolvitaireClient:
         """Set logging verbosity (1-9)."""
         return self.send_raw(f"tracelevel {_validate_int(level, 'level', 1, 9)}")
 
+    def setup_msft_mode(self, *, trace_level: int = 5) -> StatusResult:
+        """Set trace level, enter Microsoft Solitaire mode, and return initial status."""
+        self.set_trace_level(trace_level)
+        self.mode_msft()
+        return self.status()
+
     # --- Microsoft Solitaire Collection Challenge Commands ---
 
     def challenge_create(self, challenge_num: int, results_dir: str | Path) -> CommandResult:
@@ -603,7 +634,7 @@ class SolvitaireClient:
         *,
         timeout: float | None = None,
     ) -> CommandResult:
-        """Run a previously created challenge: challenge play n \"xyz\"."""
+        """Replay a previously solved challenge: challenge play n \"xyz\"."""
         num = _validate_int(challenge_num, "challenge_num", 0)
         return self.send_raw(
             f"challenge play {num} {_format_quoted_path(results_dir)}",
@@ -628,23 +659,36 @@ class SolvitaireClient:
         """Load and deal a card file."""
         return self.send_raw(f"readcards {_format_arg_path(filename)}")
 
-    def solve(self) -> CommandResult:
-        """Start asynchronous solving of currently loaded cards."""
-        return self.send_raw("solve")
+    def solve(self, *, timeout: float | None = None) -> CommandResult:
+        """Start asynchronous solving and playback of currently loaded cards."""
+        return self.send_raw("solve", timeout=timeout)
 
     def status(self) -> StatusResult:
-        """Query current state (DEALT, SOLVED, EXPOSE, CHOOSEFROM, CONFIRMCARD)."""
+        """Query current state (STARTSOLVE, DEALT, SOLVED, EXPOSE, CHOOSEFROM, CONFIRMCARD, or pause)."""
         result = self.send_raw("status")
+        parsed_status, pause_mode = _parse_status_result(result.raw)
         return StatusResult(
-            status=_parse_status(result.raw),
+            status=parsed_status,
             raw=result.raw,
             elapsed_sec=result.elapsed_sec,
+            pause_mode=pause_mode,
         )
 
     def wait(self, *, timeout: float | None = None) -> CommandResult:
         """Wait for an asynchronous solve or run to finish."""
         effective_timeout = self.wait_timeout if timeout is None else timeout
         return self.send_raw("wait", timeout=effective_timeout)
+
+    def solve_and_wait(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[CommandResult, CommandResult, StatusResult]:
+        """Start solving, block until completion via wait, and return final status."""
+        solve_res = self.solve()
+        wait_res = self.wait(timeout=timeout)
+        final_status = self.status()
+        return solve_res, wait_res, final_status
 
     def run(self, *, timeout: float | None = None) -> CommandResult:
         """Step through the entire solution."""
@@ -706,7 +750,8 @@ def main() -> None:
 
             print("=== status ===")
             st = client.status()
-            print(f"Parsed: {st.status.value}")
+            print(f"Parsed: {st.status.value} (pause_mode={st.pause_mode})")
+            print(f"Ready:  {st.is_ready_to_solve}")
             print(f"Raw:    {st.raw!r}")
     except (SolvitaireError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}")
