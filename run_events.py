@@ -87,48 +87,59 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
     )
 
 
-def _ensure_on_event_list(ui: SolitaireUI) -> None:
-    screen = ui.detect_screen()
-    if screen == ScreenState.EVENT_CHALLENGE_LIST:
-        return
-    if screen == ScreenState.EVENTS_HUB:
-        ui.open_event_challenge_list()
-        return
+def _wait_for_event_hub_or_list(
+    ui: SolitaireUI,
+    *,
+    timeout: float = 10.0,
+    max_awards: int = 10,
+    logger: RunLogger | None = None,
+) -> ScreenState:
+    """Dismiss Event Award popups and wait out transient UNKNOWN states."""
+    deadline = time.monotonic() + timeout
+    last_state = ScreenState.UNKNOWN
+    dismissed_awards = 0
+
+    while time.monotonic() < deadline:
+        last_state = ui.detect_screen()
+        if last_state == ScreenState.EVENT_AWARD:
+            dismissed_awards += 1
+            if dismissed_awards > max_awards:
+                raise SolitaireUIError(
+                    f"Dismissed more than {max_awards} Event Award popups; stopping."
+                )
+            ui.dismiss_event_award(timeout=timeout)
+            if logger is not None:
+                logger.log("  Dismissed Event Award popup.")
+            deadline = time.monotonic() + timeout
+            continue
+        if last_state in {ScreenState.EVENTS_HUB, ScreenState.EVENT_CHALLENGE_LIST}:
+            return last_state
+        time.sleep(0.25)
+
     raise SolitaireUIError(
-        f"Expected EVENTS_HUB or EVENT_CHALLENGE_LIST, found {screen.value}."
+        f"Expected EVENTS_HUB or EVENT_CHALLENGE_LIST, found {last_state.value}."
     )
 
 
-def _filter_event_tiles(
-    tiles: list[ChallengeTile],
-    args: argparse.Namespace,
-    only_nums: set[int] | None,
-    config: RunnerConfig,
-    logger: RunLogger,
-) -> list[int]:
-    targets: list[int] = []
-    for tile in tiles:
-        num = tile.label_number if tile.label_number is not None else tile.index + 1
-        if only_nums is not None and num not in only_nums:
-            continue
-        if args.start_from is not None and num < args.start_from:
-            continue
-        if args.end_at is not None and num > args.end_at:
-            continue
-        skip_reason = should_skip_tile(tile, config)
-        if skip_reason is not None:
-            if not tile.is_completed:
-                logger.log(f"Event #{num}: skipped ({skip_reason})")
-            continue
-        targets.append(num)
-    return targets
+def _ensure_on_event_list(
+    ui: SolitaireUI,
+    *,
+    timeout: float = 10.0,
+    logger: RunLogger | None = None,
+) -> None:
+    screen = _wait_for_event_hub_or_list(ui, timeout=timeout, logger=logger)
+    if screen == ScreenState.EVENT_CHALLENGE_LIST:
+        return
+    ui.open_event_challenge_list(timeout=timeout)
 
 
 def _select_and_play_event_tile(
     ui: SolitaireUI,
     challenge_num: int,
+    *,
+    logger: RunLogger | None = None,
 ) -> tuple[ChallengeTile, ScreenState]:
-    _ensure_on_event_list(ui)
+    _ensure_on_event_list(ui, logger=logger)
     tiles = ui.read_event_challenges()
     tile = next(
         (
@@ -156,6 +167,31 @@ def _select_and_play_event_tile(
     return tile, post_play_state
 
 
+def _filter_event_tiles(
+    tiles: list[ChallengeTile],
+    args: argparse.Namespace,
+    only_nums: set[int] | None,
+    config: RunnerConfig,
+    logger: RunLogger,
+) -> list[int]:
+    targets: list[int] = []
+    for tile in tiles:
+        num = tile.label_number if tile.label_number is not None else tile.index + 1
+        if only_nums is not None and num not in only_nums:
+            continue
+        if args.start_from is not None and num < args.start_from:
+            continue
+        if args.end_at is not None and num > args.end_at:
+            continue
+        skip_reason = should_skip_tile(tile, config)
+        if skip_reason is not None:
+            if not tile.is_completed:
+                logger.log(f"Event #{num}: skipped ({skip_reason})")
+            continue
+        targets.append(num)
+    return targets
+
+
 def main() -> None:
     args = _parse_args()
     config = _build_config(args)
@@ -172,13 +208,17 @@ def main() -> None:
         start_screen = ui.detect_screen()
         logger.log(f"Detected start screen: {start_screen.value}")
 
-        if start_screen not in {ScreenState.EVENTS_HUB, ScreenState.EVENT_CHALLENGE_LIST}:
+        if start_screen not in {
+            ScreenState.EVENTS_HUB,
+            ScreenState.EVENT_CHALLENGE_LIST,
+            ScreenState.EVENT_AWARD,
+        }:
             logger.log(
                 "Error: open the Events hub or the 'Choose a challenge' modal first."
             )
             sys.exit(1)
 
-        _ensure_on_event_list(ui)
+        _ensure_on_event_list(ui, logger=logger)
         initial_tiles = ui.read_event_challenges()
         targets = _filter_event_tiles(initial_tiles, args, only_nums, config, logger)
         if args.max_challenges is not None:
@@ -192,7 +232,11 @@ def main() -> None:
             for challenge_num in targets:
                 logger.divider("-")
                 logger.log(f"Event #{challenge_num}: selecting tile and clicking PLAY!...")
-                tile, post_play_state = _select_and_play_event_tile(ui, challenge_num)
+                tile, post_play_state = _select_and_play_event_tile(
+                    ui,
+                    challenge_num,
+                    logger=logger,
+                )
 
                 if post_play_state != ScreenState.CHALLENGE_OBJECTIVE:
                     logger.log(

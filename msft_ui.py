@@ -37,6 +37,7 @@ class ScreenState(str, Enum):
     WIN_SCREEN = "WIN_SCREEN"
     CHALLENGE_OBJECTIVE = "CHALLENGE_OBJECTIVE"
     EVENT_CHALLENGE_LIST = "EVENT_CHALLENGE_LIST"
+    EVENT_AWARD = "EVENT_AWARD"
     DAILY_CALENDAR = "DAILY_CALENDAR"
     DAILY_DAY = "DAILY_DAY"
     EVENTS_HUB = "EVENTS_HUB"
@@ -323,6 +324,31 @@ def _has_dealt_cards(core: Any) -> bool:
     return False
 
 
+def _is_event_award_panel(panel: Any) -> bool:
+    """Distinguish Event Award popups from the challenge picker sharing content_layout_selector_0."""
+    if _find_by_auto_id(panel, "button_ok", max_depth=3) is None:
+        return False
+    return _find_by_auto_id(panel, "button_close_2", max_depth=3) is None
+
+
+def _event_award_signature(panel: Any) -> tuple[tuple[int, ...] | None, str]:
+    title_node = _find_by_auto_id(panel, "text_title", max_depth=2)
+    title = clean_ui_text(_safe_name(title_node)) if title_node is not None else ""
+    return _get_runtime_id(panel), title
+
+
+def _is_same_event_award(
+    current_sig: tuple[tuple[int, ...] | None, str],
+    previous_sig: tuple[tuple[int, ...] | None, str],
+) -> bool:
+    prev_rid, prev_title = previous_sig
+    curr_rid, curr_title = current_sig
+    if prev_rid is not None and curr_rid is not None and curr_rid != prev_rid:
+        return False
+    if prev_title and curr_title and curr_title != prev_title:
+        return False
+    return True
+
 class SolitaireUI:
     """Object-based UI Automation controller for Microsoft Solitaire Collection."""
 
@@ -388,7 +414,10 @@ class SolitaireUI:
         if _find_by_auto_id(core, "popup_0", max_depth=2) is not None:
             return ScreenState.CHALLENGE_OBJECTIVE
 
-        if _find_by_auto_id(core, "content_layout_selector_0", max_depth=2) is not None:
+        selector = _find_by_auto_id(core, "content_layout_selector_0", max_depth=2)
+        if selector is not None:
+            if _is_event_award_panel(selector):
+                return ScreenState.EVENT_AWARD
             return ScreenState.EVENT_CHALLENGE_LIST
 
         dc_tabs = _find_by_auto_id(core, "DC_tabs_2", max_depth=2)
@@ -417,7 +446,7 @@ class SolitaireUI:
             return ScreenState.IN_GAME
 
         return ScreenState.UNKNOWN
-
+    
     # --- Daily Challenges Hub & Calendar ---
 
     def open_calendar_tab(self, *, timeout: float = 10.0) -> None:
@@ -585,7 +614,26 @@ class SolitaireUI:
         _invoke_element(play_btn, "Play (popup_0)")
         self.wait_for_board_dealt(timeout=timeout)
 
-    def click_objective_cancel(self, *, timeout: float = 10.0) -> None:
+    def _wait_for_settled_screen(
+        self,
+        *,
+        excluded_states: frozenset[ScreenState],
+        timeout: float,
+        description: str,
+    ) -> ScreenState:
+        last_state = ScreenState.UNKNOWN
+
+        def _check() -> ScreenState | None:
+            nonlocal last_state
+            last_state = self.detect_screen()
+            return None if last_state in excluded_states else last_state
+
+        try:
+            return self.wait_until(_check, timeout=timeout, description=description)
+        except SolitaireUIError as exc:
+            raise SolitaireUIError(f"{exc} (last screen={last_state.value})") from exc
+
+    def click_objective_cancel(self, *, timeout: float = 10.0) -> ScreenState:
         popup = _find_by_auto_id(self.core_window(), "popup_0", max_depth=3)
         if popup is None:
             raise SolitaireUIError("Challenge Objective popup (popup_0) not found.")
@@ -593,12 +641,12 @@ class SolitaireUI:
         if cancel_btn is None:
             raise SolitaireUIError("Cancel button (button_2) not found in popup_0.")
         _invoke_element(cancel_btn, "Cancel (popup_0)")
-        self.wait_until(
-            lambda: _find_by_auto_id(self.core_window(), "popup_0", max_depth=3) is None,
+        return self._wait_for_settled_screen(
+            excluded_states=frozenset({ScreenState.CHALLENGE_OBJECTIVE, ScreenState.UNKNOWN}),
             timeout=timeout,
-            description="Challenge Objective popup to close",
+            description="Challenge Objective popup to close and underlying screen to settle",
         )
-
+    
     def wait_for_board_dealt(self, *, timeout: float = 15.0) -> None:
         def _ready() -> bool:
             if self.detect_screen() != ScreenState.IN_GAME:
@@ -665,17 +713,93 @@ class SolitaireUI:
             current_challenge_num=current_num,
         )
 
-    def open_event_challenge_list(self, *, timeout: float = 10.0) -> None:
-        btn = _find_by_auto_id(self.core_window(), "button_show_challenges_7", max_depth=3)
-        if btn is None:
-            raise SolitaireUIError("Events Challenges button (button_show_challenges_7) not found.")
-        _invoke_element(btn, "Challenges (Events hub)")
-        self.wait_until(
-            lambda: self.detect_screen() == ScreenState.EVENT_CHALLENGE_LIST,
-            timeout=timeout,
-            description="Event 'Choose a challenge' modal",
-        )
+    def _find_event_award_panel(self) -> Any | None:
+        panel = _find_by_auto_id(self.core_window(), "content_layout_selector_0", max_depth=2)
+        if panel is not None and _is_event_award_panel(panel):
+            return panel
+        return None
 
+    def dismiss_event_award(self, *, timeout: float = 10.0) -> ScreenState:
+        """Click OK on an active Event Award popup and wait until it clears or advances."""
+        if self._find_event_award_panel() is None:
+            return self.detect_screen()
+
+        def _ready_to_click() -> tuple[str, Any, tuple[tuple[int, ...] | None, str] | None] | None:
+            panel = self._find_event_award_panel()
+            if panel is None:
+                return ("gone", None, None)
+            ok_btn = _find_by_auto_id(panel, "button_ok", max_depth=3)
+            if ok_btn is None or not _safe_enabled(ok_btn):
+                return None
+            return ("ready", ok_btn, _event_award_signature(panel))
+
+        status, ok_btn, prev_sig = self.wait_until(
+            _ready_to_click,
+            timeout=timeout,
+            description="enabled OK button on Event Award popup",
+        )
+        if status == "gone":
+            return self.detect_screen()
+
+        assert prev_sig is not None
+        _invoke_element(ok_btn, "OK (Event Award)")
+
+        def _cleared_or_replaced() -> bool:
+            panel = self._find_event_award_panel()
+            if panel is None:
+                return True
+            return not _is_same_event_award(_event_award_signature(panel), prev_sig)
+
+        self.wait_until(
+            _cleared_or_replaced,
+            timeout=timeout,
+            description="Event Award popup to close or advance",
+        )
+        return self.detect_screen()
+
+    def open_event_challenge_list(
+        self,
+        *,
+        timeout: float = 10.0,
+        max_awards: int = 10,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        invoked = False
+        last_state = ScreenState.UNKNOWN
+        dismissed_awards = 0
+
+        while time.monotonic() < deadline:
+            last_state = self.detect_screen()
+            if last_state == ScreenState.EVENT_CHALLENGE_LIST:
+                return
+            if last_state == ScreenState.EVENT_AWARD:
+                dismissed_awards += 1
+                if dismissed_awards > max_awards:
+                    raise SolitaireUIError(
+                        f"Dismissed more than {max_awards} Event Award popups while "
+                        "opening the challenge list."
+                    )
+                self.dismiss_event_award(timeout=timeout)
+                invoked = False
+                deadline = time.monotonic() + timeout
+                continue
+            if last_state == ScreenState.EVENTS_HUB and not invoked:
+                btn = _find_by_auto_id(self.core_window(), "button_show_challenges_7", max_depth=3)
+                if btn is None:
+                    time.sleep(0.25)
+                    continue
+                if not _safe_enabled(btn):
+                    if self.detect_screen() == ScreenState.EVENT_AWARD:
+                        continue
+                _invoke_element(btn, "Challenges (Events hub)")
+                invoked = True
+            time.sleep(0.25)
+
+        raise SolitaireUIError(
+            f"Timed out after {timeout:.1f}s waiting for Event 'Choose a challenge' modal "
+            f"(last screen={last_state.value})."
+        )
+    
     def read_event_challenges(self) -> list[ChallengeTile]:
         modal = _find_by_auto_id(self.core_window(), "content_layout_selector_0", max_depth=3)
         if modal is None:
@@ -744,20 +868,30 @@ class SolitaireUI:
             description="Event modal to close",
         )
 
-    def click_event_play(self, *, timeout: float = 15.0) -> ScreenState:
+    def click_event_play(
+        self,
+        *,
+        timeout: float = 15.0,
+        poll_interval: float = 0.25,
+    ) -> ScreenState:
         play_btn = _find_by_auto_id(self.core_window(), "button_play_0", max_depth=3)
         if play_btn is None:
             raise SolitaireUIError("Event PLAY! button (button_play_0) not found.")
         _invoke_element(play_btn, "PLAY! (Events hub)")
-        return self.wait_until(
-            lambda: (
-                state
-                if (state := self.detect_screen())
-                in {ScreenState.CHALLENGE_OBJECTIVE, ScreenState.IN_GAME}
-                else None
-            ),
-            timeout=timeout,
-            description="Challenge Objective popup or dealt board after Event PLAY!",
+
+        last_state = ScreenState.UNKNOWN
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            last_state = self.detect_screen()
+            if last_state == ScreenState.CHALLENGE_OBJECTIVE:
+                return last_state
+            time.sleep(poll_interval)
+
+        if last_state == ScreenState.IN_GAME:
+            return last_state
+        raise SolitaireUIError(
+            f"Timed out after {timeout:.1f}s waiting for Challenge Objective popup "
+            f"after Event PLAY! (last screen={last_state.value})."
         )
 
     # --- Completion & Level-Up Overlays ---
@@ -864,9 +998,10 @@ def main() -> None:
         tiles = ui.read_event_challenges()
         incomplete = [t.label_number for t in tiles if not t.is_completed]
         print(f"Event modal: {len(tiles)} challenges | incomplete={incomplete}")
+    elif screen == ScreenState.EVENT_AWARD:
+        print("Event Award popup detected (content_layout_selector_0 + button_ok)")
     elif screen == ScreenState.WIN_SCREEN:
         print(ui.read_win_screen())
-
 
 if __name__ == "__main__":
     main()
