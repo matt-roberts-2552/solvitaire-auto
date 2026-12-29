@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import sys
 import time
+from datetime import date
 from pathlib import Path
 
 from msft_ui import ScreenState, SolitaireUI, SolitaireUIError
@@ -15,6 +17,7 @@ from runner_common import (
     open_solvitaire_client,
     parse_csv_set,
     should_skip_tile,
+    should_stop_after_outcome,
     write_run_summary,
 )
 
@@ -24,8 +27,19 @@ def _parse_args() -> argparse.Namespace:
         description="Automate Microsoft Solitaire Daily Challenges from the Calendar or Day view."
     )
     parser.add_argument("--day", type=int, help="Run only this day number in the visible month.")
-    parser.add_argument("--start-day", type=int, help="Lowest day number to include (Calendar view).")
-    parser.add_argument("--end-day", type=int, help="Highest day number to include (Calendar view).")
+    parser.add_argument(
+        "--start-day",
+        type=int,
+        help="Starting day of the month (switches to Calendar if started on a Day tab).",
+    )
+    parser.add_argument(
+        "--end-day",
+        type=int,
+        help=(
+            "Ending day of the month (defaults to the month's final day, "
+            "or today if in the current month)."
+        ),
+    )
     parser.add_argument(
         "--newest-first",
         action="store_true",
@@ -51,6 +65,11 @@ def _parse_args() -> argparse.Namespace:
         help="Open popups, log parsed Solvitaire commands, and click Cancel without playing.",
     )
     parser.add_argument(
+        "--stop-on-fail",
+        action="store_true",
+        help="Stop and leave the board/Solvitaire open when a puzzle fails instead of continuing.",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=DEFAULT_CONFIG_PATH,
@@ -62,6 +81,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--win-timeout", type=float, default=12.0)
     parser.add_argument("--dismiss-timeout", type=float, default=35.0)
+    parser.add_argument(
+        "--exit-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait when exiting a failed puzzle via Back -> End Game.",
+    )
     return parser.parse_args()
 
 
@@ -73,9 +98,88 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
         exe_path=args.exe_path,
         win_wait_timeout=args.win_timeout,
         win_dismiss_timeout=args.dismiss_timeout,
+        exit_game_timeout=args.exit_timeout,
+        stop_on_fail=args.stop_on_fail,
         allowed_modes=parse_csv_set(args.modes),
         excluded_types=excluded,
     )
+
+
+def _validate_day_args(args: argparse.Namespace) -> None:
+    if args.day is not None and (args.start_day is not None or args.end_day is not None):
+        raise ValueError("Cannot combine --day with --start-day or --end-day.")
+    for flag, value in (
+        ("--day", args.day),
+        ("--start-day", args.start_day),
+        ("--end-day", args.end_day),
+    ):
+        if value is not None and value < 1:
+            raise ValueError(f"{flag} must be >= 1, got {value}.")
+    if (
+        args.start_day is not None
+        and args.end_day is not None
+        and args.start_day > args.end_day
+    ):
+        raise ValueError(
+            f"--start-day ({args.start_day}) cannot be greater than --end-day ({args.end_day})."
+        )
+
+
+def _uses_calendar_args(args: argparse.Namespace) -> bool:
+    return any(
+        (
+            args.day is not None,
+            args.start_day is not None,
+            args.end_day is not None,
+            args.newest_first,
+            args.max_days is not None,
+        )
+    )
+
+
+def _resolve_day_range(
+    year: int,
+    month: int,
+    args: argparse.Namespace,
+    *,
+    today: date | None = None,
+) -> tuple[int, int, int, int]:
+    """Return (start_day, requested_end_day, effective_end_day, last_day_of_month)."""
+    reference_today = date.today() if today is None else today
+    last_day = calendar.monthrange(year, month)[1]
+
+    if (year, month) < (reference_today.year, reference_today.month):
+        max_available_day = last_day
+    elif (year, month) == (reference_today.year, reference_today.month):
+        max_available_day = min(last_day, reference_today.day)
+    else:
+        max_available_day = 0
+
+    if args.day is not None:
+        if args.day > last_day:
+            raise ValueError(
+                f"--day {args.day} is out of range for {month:02d}/{year} (1..{last_day})."
+            )
+        return args.day, args.day, min(args.day, max_available_day), last_day
+
+    if args.start_day is not None and args.start_day > last_day:
+        raise ValueError(
+            f"--start-day {args.start_day} is out of range for {month:02d}/{year} (1..{last_day})."
+        )
+    if args.end_day is not None and args.end_day > last_day:
+        raise ValueError(
+            f"--end-day {args.end_day} is out of range for {month:02d}/{year} (1..{last_day})."
+        )
+
+    start_day = 1 if args.start_day is None else args.start_day
+    requested_end = max_available_day if args.end_day is None else args.end_day
+    effective_end = min(requested_end, max_available_day)
+    return start_day, requested_end, effective_end, last_day
+
+
+def _format_challenge_label(day_label: str, tile_index: int) -> str:
+    """Format a Daily Challenge log label so '#' attaches to Challenge, not Day."""
+    return f"{day_label} - Challenge #{tile_index}"
 
 
 def _select_target_days(
@@ -84,39 +188,58 @@ def _select_target_days(
     logger: RunLogger,
 ) -> tuple[int, int, list[int]]:
     year, month = ui.read_calendar_month_year()
-    days = ui.read_calendar_days()
-    candidates = [d.day for d in days if not d.is_future and not d.is_completed]
+    today = date.today()
+    start_day, requested_end, effective_end, _ = _resolve_day_range(
+        year,
+        month,
+        args,
+        today=today,
+    )
+    days = ui.read_calendar_days(today=today)
 
-    if args.day is not None:
-        candidates = [d for d in candidates if d == args.day]
-    if args.start_day is not None:
-        candidates = [d for d in candidates if d >= args.start_day]
-    if args.end_day is not None:
-        candidates = [d for d in candidates if d <= args.end_day]
+    if effective_end < start_day:
+        candidates: list[int] = []
+    else:
+        candidates = [
+            d.day
+            for d in days
+            if not d.is_future and not d.is_completed and start_day <= d.day <= effective_end
+        ]
 
     candidates.sort(reverse=args.newest_first)
     if args.max_days is not None:
         candidates = candidates[: max(args.max_days, 0)]
 
+    range_note = f"days {start_day}..{effective_end}"
+    if args.end_day is not None and requested_end > effective_end:
+        range_note = (
+            f"days {start_day}..{effective_end} "
+            f"(requested end {requested_end} capped at available day {effective_end})"
+        )
+    elif effective_end < start_day:
+        range_note = f"days {start_day}..{requested_end} (no available days yet)"
+
     logger.log(
-        f"Calendar {month:02d}/{year}: {len(candidates)} target day(s) -> {candidates}"
+        f"Calendar {month:02d}/{year} ({range_note}): "
+        f"{len(candidates)} target day(s) -> {candidates}"
     )
     return year, month, candidates
 
 
-def _ensure_on_calendar(ui: SolitaireUI) -> None:
-    screen = ui.detect_screen()
-    if screen == ScreenState.DAILY_CALENDAR:
-        return
-    if screen == ScreenState.DAILY_DAY:
-        ui.open_calendar_tab()
-        return
+def _ensure_on_calendar(ui: SolitaireUI, *, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    screen = ScreenState.UNKNOWN
+    while time.monotonic() < deadline:
+        screen = ui.detect_screen()
+        if screen == ScreenState.DAILY_CALENDAR:
+            return
+        if screen == ScreenState.DAILY_DAY:
+            ui.open_calendar_tab(timeout=timeout)
+            return
+        if screen != ScreenState.UNKNOWN:
+            break
+        time.sleep(0.25)
     raise SolitaireUIError(f"Expected DAILY_CALENDAR or DAILY_DAY, found {screen.value}.")
-
-
-def _format_challenge_label(day_label: str, tile_index: int) -> str:
-    """Format a Daily Challenge log label so '#' attaches to Challenge, not Day."""
-    return f"{day_label} - Challenge #{tile_index}"
 
 
 def _run_day_tiles(
@@ -177,8 +300,7 @@ def _run_day_tiles(
         )
         outcomes.append(outcome)
 
-        if outcome.status == "FAILED_TO_WIN":
-            logger.log("Stopping so you can inspect the current board and Solvitaire state.")
+        if should_stop_after_outcome(outcome, config, logger):
             return False
 
 
@@ -193,6 +315,7 @@ def main() -> None:
     try:
         logger.divider("=")
         logger.log(f"Starting Daily Challenge runner (dry_run={config.dry_run})")
+        _validate_day_args(args)
         ui.focus()
         start_screen = ui.detect_screen()
         logger.log(f"Detected start screen: {start_screen.value}")
@@ -203,8 +326,9 @@ def main() -> None:
             )
             sys.exit(1)
 
-        with open_solvitaire_client(config, logger) as client:
-            if start_screen == ScreenState.DAILY_DAY:
+        use_calendar = start_screen == ScreenState.DAILY_CALENDAR or _uses_calendar_args(args)
+        if not use_calendar:
+            with open_solvitaire_client(config, logger) as client:
                 _run_day_tiles(
                     ui,
                     client,
@@ -215,23 +339,30 @@ def main() -> None:
                     outcomes=outcomes,
                     max_challenges=args.max_challenges,
                 )
-            else:
-                year, month, day_nums = _select_target_days(ui, args, logger)
-                for day_num in day_nums:
-                    _ensure_on_calendar(ui)
-                    ui.select_calendar_day(day_num)
-                    keep_going = _run_day_tiles(
-                        ui,
-                        client,
-                        day_label=f"{year}-{month:02d}-{day_num:02d}",
-                        day_num=day_num,
-                        config=config,
-                        logger=logger,
-                        outcomes=outcomes,
-                        max_challenges=args.max_challenges,
-                    )
-                    if not keep_going:
-                        break
+            return
+
+        if start_screen == ScreenState.DAILY_DAY:
+            _ensure_on_calendar(ui)
+        year, month, day_nums = _select_target_days(ui, args, logger)
+        if not day_nums:
+            return
+
+        with open_solvitaire_client(config, logger) as client:
+            for day_num in day_nums:
+                _ensure_on_calendar(ui)
+                ui.select_calendar_day(day_num)
+                keep_going = _run_day_tiles(
+                    ui,
+                    client,
+                    day_label=f"{year}-{month:02d}-{day_num:02d}",
+                    day_num=day_num,
+                    config=config,
+                    logger=logger,
+                    outcomes=outcomes,
+                    max_challenges=args.max_challenges,
+                )
+                if not keep_going:
+                    break
     except KeyboardInterrupt:
         logger.log("Interrupted by user (Ctrl+C).")
     except Exception as exc:

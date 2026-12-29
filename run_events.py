@@ -15,6 +15,7 @@ from runner_common import (
     open_solvitaire_client,
     parse_csv_set,
     should_skip_tile,
+    should_stop_after_outcome,
     write_run_summary,
 )
 
@@ -48,6 +49,11 @@ def _parse_args() -> argparse.Namespace:
         help="Select tiles, click PLAY!, log parsed Solvitaire commands, and click Cancel.",
     )
     parser.add_argument(
+        "--stop-on-fail",
+        action="store_true",
+        help="Stop and leave the board/Solvitaire open when a puzzle fails instead of continuing.",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=DEFAULT_CONFIG_PATH,
@@ -59,6 +65,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--win-timeout", type=float, default=12.0)
     parser.add_argument("--dismiss-timeout", type=float, default=35.0)
+    parser.add_argument(
+        "--exit-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait when exiting a failed puzzle via Back -> End Game.",
+    )
     return parser.parse_args()
 
 
@@ -82,6 +94,8 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
         exe_path=args.exe_path,
         win_wait_timeout=args.win_timeout,
         win_dismiss_timeout=args.dismiss_timeout,
+        exit_game_timeout=args.exit_timeout,
+        stop_on_fail=args.stop_on_fail,
         allowed_modes=parse_csv_set(args.modes),
         excluded_types=excluded,
     )
@@ -257,8 +271,7 @@ def main() -> None:
                 )
                 outcomes.append(outcome)
 
-                if outcome.status == "FAILED_TO_WIN":
-                    logger.log("Stopping so you can inspect the current board and Solvitaire state.")
+                if should_stop_after_outcome(outcome, config, logger):
                     break
     except KeyboardInterrupt:
         logger.log("Interrupted by user (Ctrl+C).")
@@ -268,7 +281,7 @@ def main() -> None:
     finally:
         write_run_summary(logger, outcomes, time.monotonic() - started)
         logger.close()
-
+        
 
 if __name__ == "__main__":
     main()

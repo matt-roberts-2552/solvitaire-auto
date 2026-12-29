@@ -11,7 +11,9 @@ from pywinauto import Desktop
 
 from objective_parser import clean_ui_text, parse_score_progress
 
-DEFAULT_WINDOW_TITLE = "solitaire"
+DEFAULT_WINDOW_TITLE = "Solitaire & Casual Games"
+WINDOW_CLASS_NAME = "ApplicationFrameWindow"
+CORE_WINDOW_CLASS_NAME = "Windows.UI.Core.CoreWindow"
 
 _CELL_ID_RE = re.compile(r"^cell_(\d+)_(\d+)_4$")
 _DAILY_BUTTON_ID_RE = re.compile(r"^challenge_button_(\d+)_4$")
@@ -38,6 +40,7 @@ class ScreenState(str, Enum):
     CHALLENGE_OBJECTIVE = "CHALLENGE_OBJECTIVE"
     EVENT_CHALLENGE_LIST = "EVENT_CHALLENGE_LIST"
     EVENT_AWARD = "EVENT_AWARD"
+    END_GAME_CONFIRM = "END_GAME_CONFIRM"
     DAILY_CALENDAR = "DAILY_CALENDAR"
     DAILY_DAY = "DAILY_DAY"
     EVENTS_HUB = "EVENTS_HUB"
@@ -349,23 +352,49 @@ def _is_same_event_award(
         return False
     return True
 
+
+def _find_end_game_confirm_button(core: Any) -> Any | None:
+    """Return btn_confirm when the 'Do you want to end your game?' dialog is visible."""
+    confirm_btn = _find_by_auto_id(core, "btn_confirm", max_depth=2)
+    if confirm_btn is None:
+        return None
+    if _find_by_auto_id(core, "btn_cancel", max_depth=2) is None:
+        return None
+    btn_name = clean_ui_text(_safe_name(confirm_btn)).lower()
+    if btn_name and "end game" not in btn_name:
+        return None
+    return confirm_btn
+
+
+def _is_end_game_confirm_visible(core: Any) -> bool:
+    return _find_end_game_confirm_button(core) is not None
+
+
+def _find_core_window_child(win: Any) -> Any | None:
+    """Return the UWP CoreWindow child inside an ApplicationFrameWindow."""
+    try:
+        for child in win.children():
+            if _safe_class(child) == CORE_WINDOW_CLASS_NAME:
+                return child
+    except Exception:
+        return None
+    return None
+
+
+def _find_in_game_back_button(core: Any) -> Any | None:
+    """Return the in-game title-bar Back button (button_back_1)."""
+    bar = _find_by_auto_id(core, "titleBarContent", max_depth=2)
+    if bar is None:
+        return None
+    return _find_by_auto_id(bar, "button_back_1", max_depth=2)
+
+
 class SolitaireUI:
     """Object-based UI Automation controller for Microsoft Solitaire Collection."""
 
     def __init__(self, window_title: str = DEFAULT_WINDOW_TITLE) -> None:
         self.window_title = window_title
         self._desktop = Desktop(backend="uia")
-
-    def find_window(self) -> Any:
-        needle = self.window_title.strip().lower()
-        for win in self._desktop.windows(visible_only=True):
-            try:
-                title = win.window_text() or ""
-            except Exception:
-                continue
-            if needle in title.lower():
-                return win
-        raise SolitaireUIError(f"Window matching {self.window_title!r} not found.")
 
     def focus(self) -> None:
         win = self.find_window()
@@ -374,15 +403,31 @@ class SolitaireUI:
         except Exception:
             pass
 
+    def find_window(self) -> Any:
+        target_title = self.window_title.strip().lower()
+        for win in self._desktop.windows(visible_only=True):
+            if _safe_class(win) != WINDOW_CLASS_NAME:
+                continue
+            try:
+                title = (win.window_text() or "").strip().lower()
+            except Exception:
+                continue
+            if title != target_title:
+                continue
+            if _find_core_window_child(win) is not None:
+                return win
+        raise SolitaireUIError(
+            f"Window {self.window_title!r} (class={WINDOW_CLASS_NAME}) not found."
+        )
+
     def core_window(self) -> Any:
         win = self.find_window()
-        try:
-            for child in win.children():
-                if _safe_class(child) == "Windows.UI.Core.CoreWindow":
-                    return child
-        except Exception:
-            pass
-        return win
+        core = _find_core_window_child(win)
+        if core is None:
+            raise SolitaireUIError(
+                f"{CORE_WINDOW_CLASS_NAME} child not found inside {self.window_title!r}."
+            )
+        return core
 
     def wait_until(
         self,
@@ -437,6 +482,9 @@ class SolitaireUI:
 
         if _find_by_auto_id(core, "button_show_challenges_7", max_depth=2) is not None:
             return ScreenState.EVENTS_HUB
+
+        if _is_end_game_confirm_visible(core):
+            return ScreenState.END_GAME_CONFIRM
 
         if _find_by_auto_id(core, "titleBarContent", max_depth=2) is not None and (
             _find_by_auto_id(core, "content_buttons", max_depth=2) is not None
@@ -683,6 +731,83 @@ class SolitaireUI:
             score_target=target,
         )
 
+    def exit_current_game(
+        self,
+        *,
+        timeout: float = 15.0,
+        retry_interval: float = 2.5,
+        max_attempts: int = 3,
+    ) -> ScreenState:
+        """Exit an active puzzle via Back -> End Game and wait until back on the hub."""
+        self.focus()
+        deadline = time.monotonic() + timeout
+        back_attempts = 0
+        confirm_attempts = 0
+        last_back_at = 0.0
+        last_confirm_at = 0.0
+        last_state = ScreenState.UNKNOWN
+        last_error = ""
+        exit_targets = frozenset(
+            {
+                ScreenState.DAILY_DAY,
+                ScreenState.DAILY_CALENDAR,
+                ScreenState.EVENTS_HUB,
+                ScreenState.EVENT_CHALLENGE_LIST,
+                ScreenState.EVENT_AWARD,
+                ScreenState.WIN_SCREEN,
+                ScreenState.LEVEL_UP,
+            }
+        )
+
+        while time.monotonic() < deadline:
+            last_state = self.detect_screen()
+            if last_state in exit_targets:
+                return last_state
+
+            now = time.monotonic()
+            if last_state == ScreenState.END_GAME_CONFIRM:
+                if confirm_attempts < max_attempts and (
+                    confirm_attempts == 0 or now - last_confirm_at >= retry_interval
+                ):
+                    if confirm_attempts > 0:
+                        self.focus()
+                    confirm_btn = _find_end_game_confirm_button(self.core_window())
+                    if confirm_btn is not None and _safe_enabled(confirm_btn):
+                        try:
+                            _invoke_element(confirm_btn, "End Game (confirm dialog)")
+                        except SolitaireUIError as exc:
+                            last_error = str(exc)
+                        confirm_attempts += 1
+                        last_confirm_at = time.monotonic()
+                time.sleep(0.25)
+                continue
+
+            if last_state == ScreenState.IN_GAME:
+                if back_attempts < max_attempts and (
+                    back_attempts == 0 or now - last_back_at >= retry_interval
+                ):
+                    if back_attempts > 0:
+                        self.focus()
+                    back_btn = _find_in_game_back_button(self.core_window())
+                    if back_btn is not None and _safe_enabled(back_btn):
+                        try:
+                            _invoke_element(back_btn, "Back (in-game title bar)")
+                        except SolitaireUIError as exc:
+                            last_error = str(exc)
+                        back_attempts += 1
+                        last_back_at = time.monotonic()
+                time.sleep(0.25)
+                continue
+
+            time.sleep(0.25)
+
+        error_note = f", last_error={last_error!r}" if last_error else ""
+        raise SolitaireUIError(
+            f"Timed out after {timeout:.1f}s exiting puzzle back to hub "
+            f"(last screen={last_state.value}, back_attempts={back_attempts}, "
+            f"confirm_attempts={confirm_attempts}{error_note})."
+        )
+    
     # --- Events Hub & Challenge Picker ---
 
     def read_event_hub(self) -> EventHubInfo:

@@ -33,6 +33,8 @@ class RunnerConfig:
     win_dismiss_timeout: float = 35.0
     score_poll_timeout: float = 2.5
     board_settle_delay: float = 0.4
+    exit_game_timeout: float = 15.0
+    stop_on_fail: bool = False
     win_poll_interval: float | None = None
     win_overlay_grace_sec: float | None = None
     allowed_modes: frozenset[str] | None = None
@@ -52,6 +54,7 @@ class PuzzleOutcome:
     elapsed_s: float
     win_stats: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+    returned_to_hub: bool = True
 
 
 @dataclass(frozen=True)
@@ -355,6 +358,7 @@ def read_start_score(
     )
     return 0
 
+
 def _poll_screen_state(ui: SolitaireUI) -> tuple[ScreenState | None, str | None]:
     """Return the current ScreenState or an error message if UIA detection fails."""
     try:
@@ -497,6 +501,114 @@ def _wait_for_solve_or_win_overlay(
     )
 
 
+def _handle_failed_solve(
+    ui: SolitaireUI,
+    client: Any,
+    *,
+    label: str,
+    game_mode: str,
+    tile_type: str,
+    difficulty: str,
+    goal_text: str,
+    api_cmd: str,
+    started: float,
+    full_note: str,
+    config: RunnerConfig,
+    logger: RunLogger,
+) -> PuzzleOutcome:
+    """Abort stuck solver and exit back to the hub/day view unless stop_on_fail is set."""
+    logger.log(f"  Did not reach win screen after solve ({full_note}).")
+    if config.stop_on_fail:
+        logger.log("  --stop-on-fail is set; leaving board and Solvitaire open for inspection.")
+        return PuzzleOutcome(
+            label=label,
+            game_mode=game_mode,
+            challenge_type=tile_type,
+            difficulty=difficulty,
+            goal_text=goal_text,
+            api_command=api_cmd,
+            status="FAILED_TO_WIN",
+            elapsed_s=time.monotonic() - started,
+            notes=full_note,
+            returned_to_hub=False,
+        )
+
+    logger.log("  Aborting solvitairec.exe and exiting failed puzzle...")
+    client.abort()
+    try:
+        landed_state = ui.exit_current_game(timeout=config.exit_game_timeout)
+    except SolitaireUIError as exc:
+        logger.log(f"  Warning: failed to exit puzzle back to hub ({exc}).")
+        return PuzzleOutcome(
+            label=label,
+            game_mode=game_mode,
+            challenge_type=tile_type,
+            difficulty=difficulty,
+            goal_text=goal_text,
+            api_command=api_cmd,
+            status="FAILED_TO_WIN",
+            elapsed_s=time.monotonic() - started,
+            notes=f"{full_note}; exit_error={exc}",
+            returned_to_hub=False,
+        )
+
+    if landed_state in WIN_OVERLAY_STATES:
+        logger.log(
+            f"  Detected late {landed_state.value} while exiting; dismissing win overlays..."
+        )
+        win_info = ui.dismiss_win_and_level_up(timeout=config.win_dismiss_timeout)
+        elapsed = time.monotonic() - started
+        points = win_info.stats.get("Points Earned", "n/a")
+        logger.log(
+            f"  Completed (late win) in {elapsed:.1f}s | level={win_info.level_number} | "
+            f"points={points}"
+        )
+        return PuzzleOutcome(
+            label=label,
+            game_mode=game_mode,
+            challenge_type=tile_type,
+            difficulty=difficulty,
+            goal_text=goal_text,
+            api_command=api_cmd,
+            status="COMPLETED",
+            elapsed_s=elapsed,
+            win_stats=win_info.stats,
+            notes=f"late_{landed_state.value.lower()}",
+            returned_to_hub=True,
+        )
+
+    logger.log(f"  Exited failed puzzle to {landed_state.value}; continuing run.")
+    return PuzzleOutcome(
+        label=label,
+        game_mode=game_mode,
+        challenge_type=tile_type,
+        difficulty=difficulty,
+        goal_text=goal_text,
+        api_command=api_cmd,
+        status="FAILED_TO_WIN",
+        elapsed_s=time.monotonic() - started,
+        notes=f"{full_note}; exited_to={landed_state.value}",
+        returned_to_hub=True,
+    )
+
+
+def should_stop_after_outcome(
+    outcome: PuzzleOutcome,
+    config: RunnerConfig,
+    logger: RunLogger,
+) -> bool:
+    """Return True when the runner should halt after this puzzle outcome."""
+    if outcome.status != "FAILED_TO_WIN":
+        return False
+    if config.stop_on_fail:
+        logger.log("Stopping due to --stop-on-fail.")
+        return True
+    if not outcome.returned_to_hub:
+        logger.log("Stopping because runner could not exit back to the hub safely.")
+        return True
+    return False
+
+
 def execute_open_popup_challenge(
     ui: SolitaireUI,
     client: Any | None,
@@ -606,17 +718,19 @@ def execute_open_popup_challenge(
                 f"pause_mode={monitor.final_status.pause_mode}, "
                 f"wait={_summarize_raw_output(monitor.wait_res.raw)!r}"
             )
-            logger.log(f"  Did not reach win screen after solve ({full_note}).")
-            return PuzzleOutcome(
+            return _handle_failed_solve(
+                ui,
+                client,
                 label=label,
                 game_mode=game_mode,
-                challenge_type=tile_type,
+                tile_type=tile_type,
                 difficulty=difficulty,
                 goal_text=objective.goal_text,
-                api_command=api_cmd,
-                status="FAILED_TO_WIN",
-                elapsed_s=time.monotonic() - started,
-                notes=full_note,
+                api_cmd=api_cmd,
+                started=started,
+                full_note=full_note,
+                config=config,
+                logger=logger,
             )
 
     logger.log(
