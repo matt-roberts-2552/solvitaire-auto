@@ -114,6 +114,11 @@ def _ensure_on_calendar(ui: SolitaireUI) -> None:
     raise SolitaireUIError(f"Expected DAILY_CALENDAR or DAILY_DAY, found {screen.value}.")
 
 
+def _format_challenge_label(day_label: str, tile_index: int) -> str:
+    """Format a Daily Challenge log label so '#' attaches to Challenge, not Day."""
+    return f"{day_label} - Challenge #{tile_index}"
+
+
 def _run_day_tiles(
     ui: SolitaireUI,
     client: object | None,
@@ -147,15 +152,17 @@ def _run_day_tiles(
         tile = pending[0]
         attempted_indices.add(tile.index)
         skip_reason = should_skip_tile(tile, config)
-        label = f"{day_label} #{tile.index}"
+        label = _format_challenge_label(day_label, tile.index)
 
         if skip_reason is not None:
             logger.log(f"{label}: skipped ({skip_reason})")
             continue
 
+        run_num = len(outcomes) + 1
         logger.divider("-")
         logger.log(
-            f"{label}: opening {tile.game_mode} | {tile.challenge_type} | {tile.difficulty}"
+            f"{label} (run #{run_num}): opening {tile.game_mode} | "
+            f"{tile.challenge_type} | {tile.difficulty}"
         )
         ui.open_daily_challenge(tile.index)
         outcome = execute_open_popup_challenge(
