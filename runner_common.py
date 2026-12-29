@@ -37,6 +37,7 @@ class RunnerConfig:
     win_overlay_grace_sec: float | None = None
     allowed_modes: frozenset[str] | None = None
     excluded_types: frozenset[str] = frozenset()
+    excluded_mode_types: frozenset[tuple[str, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -160,15 +161,62 @@ def _parse_timing_value(
     return value
 
 
+def _load_config_json(config_path: Path) -> dict[str, Any]:
+    """Load config.json as a dict, returning an empty dict if the file does not exist."""
+    config_file = config_path.expanduser().resolve()
+    if not config_file.is_file():
+        return {}
+    loaded = json.loads(config_file.read_text(encoding="utf-8-sig"))
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected a JSON object in {config_file}.")
+    return loaded
+
+
+def _parse_skip_mode_types(
+    raw_value: object,
+    config_path: Path,
+) -> frozenset[tuple[str, str]]:
+    """Parse skip_mode_types mapping (e.g. {'spider': ['score']}) into normalized pairs."""
+    if raw_value is None:
+        return frozenset()
+    if not isinstance(raw_value, dict):
+        raise ValueError(
+            f"skip_mode_types in {config_path} must be a JSON object mapping game mode "
+            'to a list of challenge type substrings (e.g. {"spider": ["score"]}).'
+        )
+
+    pairs: set[tuple[str, str]] = set()
+    for raw_mode, raw_types in raw_value.items():
+        if not isinstance(raw_mode, str) or not raw_mode.strip():
+            raise ValueError(
+                f"Invalid game mode key {raw_mode!r} in skip_mode_types ({config_path})."
+            )
+        if not isinstance(raw_types, list):
+            raise ValueError(
+                f"skip_mode_types[{raw_mode!r}] in {config_path} must be a list of strings."
+            )
+        mode_norm = raw_mode.strip().lower()
+        for raw_type in raw_types:
+            if not isinstance(raw_type, str) or not raw_type.strip():
+                raise ValueError(
+                    f"Invalid challenge type entry {raw_type!r} in "
+                    f"skip_mode_types[{raw_mode!r}] ({config_path})."
+                )
+            pairs.add((mode_norm, raw_type.strip().lower()))
+    return frozenset(pairs)
+
+
+def _resolve_skip_mode_types(config: RunnerConfig) -> frozenset[tuple[str, str]]:
+    if config.excluded_mode_types is not None:
+        return config.excluded_mode_types
+    resolved_path = config.config_path.expanduser().resolve()
+    data = _load_config_json(resolved_path)
+    return _parse_skip_mode_types(data.get("skip_mode_types"), resolved_path)
+
+
 def _resolve_monitor_timings(config: RunnerConfig) -> tuple[float, float]:
     """Load blanket win-overlay polling settings from config.json with optional overrides."""
-    data: dict[str, Any] = {}
-    config_file = config.config_path.expanduser().resolve()
-    if config_file.is_file():
-        loaded = json.loads(config_file.read_text(encoding="utf-8-sig"))
-        if not isinstance(loaded, dict):
-            raise ValueError(f"Expected a JSON object in {config_file}.")
-        data = loaded
+    data = _load_config_json(config.config_path)
 
     poll_raw = (
         config.win_poll_interval
@@ -260,12 +308,16 @@ def open_solvitaire_client(
 def should_skip_tile(tile: ChallengeTile, config: RunnerConfig) -> str | None:
     if tile.is_completed:
         return "already completed"
-    if config.allowed_modes is not None and tile.game_mode.lower() not in config.allowed_modes:
+    mode_lower = tile.game_mode.lower()
+    if config.allowed_modes is not None and mode_lower not in config.allowed_modes:
         return f"mode filtered out ({tile.game_mode})"
     ctype_lower = tile.challenge_type.lower()
     for excluded in config.excluded_types:
         if excluded in ctype_lower:
             return f"challenge type excluded ({tile.challenge_type})"
+    for excluded_mode, excluded_type in _resolve_skip_mode_types(config):
+        if excluded_mode == mode_lower and excluded_type in ctype_lower:
+            return f"mode/type excluded ({tile.game_mode} {tile.challenge_type})"
     return None
 
 
