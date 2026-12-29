@@ -1,9 +1,12 @@
 {
   "solvitaire_exe_path": "D:\\Solvitaire_v5.2.0\\solvitairec.exe",
+  "trace_level": 9,
   "working_dir": null,
   "results_dir": "D:\\source\\solvitaire-auto\\results",
   "startup_timeout": 30.0,
   "command_timeout": 30.0,
-  "wait_timeout": 3600.0,
+  "win_poll_interval": 1.0,
+  "win_overlay_grace_sec": 2.0,
+  "wait_timeout": 900.0,
   "line_ending": "\n"
 }

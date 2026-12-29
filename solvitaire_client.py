@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import codecs
+import csv
+import io
 import json
 import re
 import subprocess
@@ -82,6 +84,7 @@ class SolvitaireConfig:
     command_timeout: float = 30.0
     wait_timeout: float = 3600.0
     line_ending: str = "\n"
+    trace_level: int = 5
 
 
 @dataclass(frozen=True)
@@ -172,6 +175,14 @@ def _parse_line_ending(raw_value: object) -> str:
     return raw_value
 
 
+def _parse_trace_level(raw_value: object, default: int = 5) -> int:
+    if raw_value is None:
+        return default
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+        raise ValueError(f"trace_level must be an integer, got {type(raw_value).__name__}.")
+    return _validate_int(raw_value, "trace_level", 1, 9)
+
+
 def load_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> SolvitaireConfig:
     """Load and validate Solvitaire paths and runtime settings from JSON."""
     resolved_config_path = Path(config_path).expanduser().resolve()
@@ -208,6 +219,7 @@ def load_config(config_path: str | Path = DEFAULT_CONFIG_PATH) -> SolvitaireConf
             3600.0,
         ),
         line_ending=_parse_line_ending(data.get("line_ending")),
+        trace_level=_parse_trace_level(data.get("trace_level"), 5),
     )
 
 
@@ -328,6 +340,118 @@ def _build_keystroke_command(
     return " ".join(parts)
 
 
+def _close_stdin(proc: subprocess.Popen[bytes]) -> None:
+    if proc.stdin is not None and not proc.stdin.closed:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+
+def _list_pids_by_image(image_name: str) -> set[int]:
+    """Return active PIDs matching image_name via Windows tasklist."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5.0,
+            check=False,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+
+    if completed.returncode != 0:
+        return set()
+
+    pids: set[int] = set()
+    target = image_name.lower()
+    for row in csv.reader(io.StringIO(completed.stdout)):
+        if len(row) >= 2 and row[0].strip().lower() == target and row[1].strip().isdigit():
+            pids.add(int(row[1].strip()))
+    return pids
+
+
+def _taskkill_tree(pid: int) -> tuple[bool, str]:
+    """Force-terminate a Windows process and all of its descendants."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        completed = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5.0,
+            check=False,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+    detail = " ".join(
+        part.strip() for part in (completed.stdout, completed.stderr) if part.strip()
+    )
+    if completed.returncode == 0:
+        return True, detail or "terminated"
+    # Exit code 128 indicates the PID had already exited before taskkill ran.
+    if completed.returncode == 128 or "not found" in detail.lower():
+        return True, detail or "already exited"
+    return False, f"exit {completed.returncode}: {detail}"
+
+
+def _wait_for_image_extras_exit(
+    image_name: str,
+    pre_start_pids: set[int],
+    *,
+    timeout: float,
+) -> set[int]:
+    """Poll until no newly spawned processes matching image_name remain."""
+    deadline = time.monotonic() + timeout
+    remaining = _list_pids_by_image(image_name) - pre_start_pids
+    while remaining and time.monotonic() < deadline:
+        time.sleep(0.1)
+        remaining = _list_pids_by_image(image_name) - pre_start_pids
+    return remaining
+
+
+def _kill_process_and_extras(
+    proc: subprocess.Popen[bytes],
+    image_name: str,
+    pre_start_pids: set[int],
+    *,
+    timeout: float = 3.0,
+) -> tuple[bool, str]:
+    """Terminate proc's tree plus any newly spawned PIDs matching image_name."""
+    messages: list[str] = []
+    if proc.poll() is None:
+        ok, detail = _taskkill_tree(proc.pid)
+        messages.append(f"pid {proc.pid}: {detail}")
+        if not ok:
+            try:
+                proc.kill()
+            except OSError as exc:
+                messages.append(f"proc.kill() failed: {exc}")
+
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        messages.append(f"pid {proc.pid} still alive after {timeout:.1f}s")
+
+    extra_pids = _list_pids_by_image(image_name) - pre_start_pids
+    for extra_pid in sorted(extra_pids):
+        _, detail = _taskkill_tree(extra_pid)
+        messages.append(f"extra pid {extra_pid}: {detail}")
+
+    remaining_extra = _wait_for_image_extras_exit(image_name, pre_start_pids, timeout=2.0)
+    still_running = proc.poll() is None or bool(remaining_extra)
+    if remaining_extra:
+        messages.append(f"still running {image_name} PID(s): {sorted(remaining_extra)}")
+    return (not still_running), "; ".join(messages)
+
+
 class SolvitaireClient:
     """Thin stdin/stdout wrapper around Solvitaire v5.2.0 solvitairec.exe."""
 
@@ -340,6 +464,7 @@ class SolvitaireClient:
         command_timeout: float = 30.0,
         wait_timeout: float = 3600.0,
         line_ending: str = "\n",
+        trace_level: int = 5,
         on_chunk: Callable[[str], None] | None = None,
     ) -> None:
         self.exe_path = Path(exe_path).expanduser().resolve()
@@ -352,10 +477,12 @@ class SolvitaireClient:
         self.command_timeout = command_timeout
         self.wait_timeout = wait_timeout
         self.line_ending = line_ending
+        self.trace_level = _validate_int(trace_level, "trace_level", 1, 9)
         self.on_chunk = on_chunk
 
         self.startup_banner = ""
         self._proc: subprocess.Popen[bytes] | None = None
+        self._pre_start_pids: set[int] = set()
         self._reader_thread: threading.Thread | None = None
         self._cond = threading.Condition()
         self._buffer = ""
@@ -376,6 +503,7 @@ class SolvitaireClient:
             command_timeout=config.command_timeout,
             wait_timeout=config.wait_timeout,
             line_ending=config.line_ending,
+            trace_level=config.trace_level,
             on_chunk=on_chunk,
         )
 
@@ -399,10 +527,19 @@ class SolvitaireClient:
                 f"Update solvitaire_exe_path in config.json."
             )
 
+        existing_pids = _list_pids_by_image(self.exe_path.name)
+        if existing_pids:
+            pid_list = ", ".join(str(pid) for pid in sorted(existing_pids))
+            raise SolvitaireProcessError(
+                f"{self.exe_path.name} is already running (PID(s): {pid_list}). "
+                "Close the existing instance before starting a new one."
+            )
+
         with self._cond:
             self._buffer = ""
             self._eof = False
 
+        self._pre_start_pids = existing_pids
         self._proc = subprocess.Popen(
             [str(self.exe_path)],
             cwd=str(self.working_dir),
@@ -423,32 +560,49 @@ class SolvitaireClient:
         self.startup_banner = banner
         return banner
 
-    def close(self) -> None:
+    def _shutdown_process(self, *, graceful_stdin_wait: float) -> None:
         proc = self._proc
-        self._proc = None
         if proc is None:
             return
 
-        if proc.stdin is not None and not proc.stdin.closed:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-
-        if proc.poll() is None:
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
+        if graceful_stdin_wait > 0:
+            _close_stdin(proc)
+            if proc.poll() is None:
                 try:
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=graceful_stdin_wait)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
+                    pass
+
+        stopped, detail = _kill_process_and_extras(
+            proc,
+            self.exe_path.name,
+            self._pre_start_pids,
+        )
+        _close_stdin(proc)
+
+        if not stopped:
+            raise SolvitaireProcessError(
+                f"Failed to stop {self.exe_path.name} completely ({detail}). "
+                "Refusing to launch a second instance."
+            )
+
+        self._proc = None
+        self._pre_start_pids = set()
+        with self._cond:
+            self._eof = True
+            self._cond.notify_all()
 
         if self._reader_thread is not None:
             self._reader_thread.join(timeout=1.0)
             self._reader_thread = None
+
+    def close(self) -> None:
+        """Close stdin and shut down solvitairec.exe's process tree gracefully, escalating if needed."""
+        self._shutdown_process(graceful_stdin_wait=3.0)
+
+    def abort(self) -> None:
+        """Immediately force-kill solvitairec.exe's process tree (used to break a stuck loop)."""
+        self._shutdown_process(graceful_stdin_wait=0.0)
 
     def _reader_loop(self) -> None:
         proc = self._proc
@@ -565,9 +719,10 @@ class SolvitaireClient:
         """Set logging verbosity (1-9)."""
         return self.send_raw(f"tracelevel {_validate_int(level, 'level', 1, 9)}")
 
-    def setup_msft_mode(self, *, trace_level: int = 5) -> StatusResult:
+    def setup_msft_mode(self, *, trace_level: int | None = None) -> StatusResult:
         """Set trace level, enter Microsoft Solitaire mode, and return initial status."""
-        self.set_trace_level(trace_level)
+        effective_level = self.trace_level if trace_level is None else trace_level
+        self.set_trace_level(effective_level)
         self.mode_msft()
         return self.status()
 
@@ -740,13 +895,14 @@ def main() -> None:
         print(f"Loaded config: {DEFAULT_CONFIG_PATH}")
         print(f"Executable:    {config.solvitaire_exe_path}")
         print(f"Results dir:   {config.results_dir}")
+        print(f"Trace level:   {config.trace_level}")
 
         with SolvitaireClient.from_config(config) as client:
             print("=== Startup Banner ===")
             print(client.startup_banner)
 
-            print("=== tracelevel 5 ===")
-            print(client.set_trace_level(5).raw)
+            print(f"=== tracelevel {config.trace_level} ===")
+            print(client.set_trace_level(config.trace_level).raw)
 
             print("=== status ===")
             st = client.status()

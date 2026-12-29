@@ -7,11 +7,12 @@ from pathlib import Path
 
 from msft_ui import ChallengeTile, ScreenState, SolitaireUI, SolitaireUIError
 from runner_common import (
+    DEFAULT_CONFIG_PATH,
     PuzzleOutcome,
     RunLogger,
     RunnerConfig,
-    build_solvitaire_client,
     execute_open_popup_challenge,
+    open_solvitaire_client,
     parse_csv_set,
     should_skip_tile,
     write_run_summary,
@@ -46,7 +47,16 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Select tiles, click PLAY!, log parsed Solvitaire commands, and click Cancel.",
     )
-    parser.add_argument("--base-url", help="Optional override URL for SolvitaireClient.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=DEFAULT_CONFIG_PATH,
+        help=f"Path to config.json containing solvitaire_exe_path (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
+        "--exe-path",
+        help="Optional override path to solvitairec.exe (overrides config.json).",
+    )
     parser.add_argument("--win-timeout", type=float, default=12.0)
     parser.add_argument("--dismiss-timeout", type=float, default=35.0)
     return parser.parse_args()
@@ -68,7 +78,8 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
     excluded = parse_csv_set(args.skip_types) or frozenset()
     return RunnerConfig(
         dry_run=args.dry_run,
-        base_url=args.base_url,
+        config_path=args.config,
+        exe_path=args.exe_path,
         win_wait_timeout=args.win_timeout,
         win_dismiss_timeout=args.dismiss_timeout,
         allowed_modes=parse_csv_set(args.modes),
@@ -167,7 +178,6 @@ def main() -> None:
             )
             sys.exit(1)
 
-        client = build_solvitaire_client(config)
         _ensure_on_event_list(ui)
         initial_tiles = ui.read_event_challenges()
         targets = _filter_event_tiles(initial_tiles, args, only_nums, config, logger)
@@ -175,34 +185,37 @@ def main() -> None:
             targets = targets[: max(args.max_challenges, 0)]
 
         logger.log(f"Planned Event challenge(s): {targets}")
+        if not targets:
+            return
 
-        for challenge_num in targets:
-            logger.divider("-")
-            logger.log(f"Event #{challenge_num}: selecting tile and clicking PLAY!...")
-            tile, post_play_state = _select_and_play_event_tile(ui, challenge_num)
+        with open_solvitaire_client(config, logger) as client:
+            for challenge_num in targets:
+                logger.divider("-")
+                logger.log(f"Event #{challenge_num}: selecting tile and clicking PLAY!...")
+                tile, post_play_state = _select_and_play_event_tile(ui, challenge_num)
 
-            if post_play_state != ScreenState.CHALLENGE_OBJECTIVE:
-                logger.log(
-                    f"Event #{challenge_num}: expected CHALLENGE_OBJECTIVE popup after PLAY!, "
-                    f"got {post_play_state.value}. Stopping for inspection."
+                if post_play_state != ScreenState.CHALLENGE_OBJECTIVE:
+                    logger.log(
+                        f"Event #{challenge_num}: expected CHALLENGE_OBJECTIVE popup after PLAY!, "
+                        f"got {post_play_state.value}. Stopping for inspection."
+                    )
+                    break
+
+                outcome = execute_open_popup_challenge(
+                    ui,
+                    client,
+                    label=f"Event #{challenge_num}",
+                    tile_mode=tile.game_mode,
+                    tile_type=tile.challenge_type,
+                    tile_difficulty=tile.difficulty,
+                    config=config,
+                    logger=logger,
                 )
-                break
+                outcomes.append(outcome)
 
-            outcome = execute_open_popup_challenge(
-                ui,
-                client,
-                label=f"Event #{challenge_num}",
-                tile_mode=tile.game_mode,
-                tile_type=tile.challenge_type,
-                tile_difficulty=tile.difficulty,
-                config=config,
-                logger=logger,
-            )
-            outcomes.append(outcome)
-
-            if outcome.status == "FAILED_TO_WIN":
-                logger.log("Stopping so you can inspect the current board and Solvitaire state.")
-                break
+                if outcome.status == "FAILED_TO_WIN":
+                    logger.log("Stopping so you can inspect the current board and Solvitaire state.")
+                    break
     except KeyboardInterrupt:
         logger.log("Interrupted by user (Ctrl+C).")
     except Exception as exc:
