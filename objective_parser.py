@@ -28,11 +28,7 @@ _CLEAR_SUIT_WORD_CARD_RE = re.compile(
     re.IGNORECASE,
 )
 _CLEAR_RANK_COUNT_RE = re.compile(r"^clear\s+(\d+)\s+([a-z0-9]+)$", re.IGNORECASE)
-# Unconfirmed exact wording for Stack Challenges; verify against a live Stack Challenge popup.
-_CLEAR_STACKS_RE = re.compile(
-    r"^(?:clear|complete|build|create)\s+(\d+)\s+stacks?$",
-    re.IGNORECASE,
-)
+_COMPLETE_STACKS_RE = re.compile(r"^complete\s+(\d+)\s+stacks?$", re.IGNORECASE)
 _EARN_SCORE_RE = re.compile(r"^earn\s+a\s+score\s+of\s+([\d,]+)$", re.IGNORECASE)
 _SCORE_PROGRESS_RE = re.compile(r"^\s*([\d,]+)\s*/\s*([\d,]+)\s*$")
 
@@ -146,7 +142,7 @@ def _parse_rank_token(token: str) -> int | None:
 
 
 def _strip_trailing_qualifiers(text: str) -> tuple[str, int | None, int | None]:
-    core = text.strip()
+    core = text.strip().rstrip(".").strip()
     deals: int | None = None
     moves: int | None = None
 
@@ -170,11 +166,11 @@ def _strip_trailing_qualifiers(text: str) -> tuple[str, int | None, int | None]:
 
         break
 
-    return core, deals, moves
+    return core.rstrip(".").strip(), deals, moves
 
 
 def parse_score_progress(txt_score: str) -> tuple[int, int] | None:
-    """Parse '<current>/<target>' (e.g. '500/32,000' or '0/4') from titleBarContent."""
+    """Parse '<current>/<target>' (e.g. '500/700' or '0/4') from titleBarContent."""
     cleaned = clean_ui_text(txt_score)
     match = _SCORE_PROGRESS_RE.match(cleaned)
     if not match:
@@ -251,7 +247,7 @@ def parse_objective(raw_goal_text: str) -> ParsedObjective:
                 moves=moves,
             )
 
-    match_stacks = _CLEAR_STACKS_RE.match(core)
+    match_stacks = _COMPLETE_STACKS_RE.match(core)
     if match_stacks:
         return ParsedObjective(
             kind=ObjectiveKind.STACKS,
@@ -285,6 +281,9 @@ def _run_self_test() -> None:
         ("Clear 4 Fives from the board", 0, "challenge cards 4 5"),
         ("Clear 6 Nines in 1 deal", 0, "challenge cards 6 9"),
         ("Challenge 7: Clear 12 Fours in 1 deal", 0, "challenge cards 12 4"),
+        ("Complete 4 stacks", 0, "challenge stacks 4"),
+        ("Complete 4 stacks.", 0, "challenge stacks 4"),
+        ("Earn a score of 700", 500, "challenge score 500 700"),
         ("Earn a score of 32,000", 500, "challenge score 500 32000"),
         ("Earn a score of 32,000 in 40 moves", 500, "challenge score 500 32000 40"),
     ]
@@ -294,6 +293,7 @@ def _run_self_test() -> None:
         assert actual == expected, f"{raw!r}: expected {expected!r}, got {actual!r}"
         print(f"[OK] {raw!r} -> {actual} (deals={parsed.deals}, moves={parsed.moves})")
 
+    assert parse_score_progress("500/700") == (500, 700)
     assert parse_score_progress("500/32,000") == (500, 32000)
     assert parse_score_progress("0/4") == (0, 4)
     print("[OK] parse_score_progress checks passed.")

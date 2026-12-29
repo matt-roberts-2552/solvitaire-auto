@@ -316,7 +316,7 @@ def _has_dealt_cards(core: Any) -> bool:
         auto_id = _safe_auto_id(node)
         if auto_id.startswith("Card_"):
             return True
-        if auto_id.startswith(("Pile_Tableau_", "Pile_Stock_", "Pile_Waste_")):
+        if auto_id.startswith("Pile_"):
             name = clean_ui_text(_safe_name(node)).lower()
             if name and "empty" not in name:
                 return True
@@ -395,7 +395,14 @@ class SolitaireUI:
         if dc_tabs is not None:
             if _find_by_auto_id(dc_tabs, "button_today", max_depth=3) is not None:
                 return ScreenState.DAILY_CALENDAR
-            if _find_by_auto_id(dc_tabs, "challenge_button_1_4", max_depth=4) is not None:
+            if (
+                _find_first(
+                    dc_tabs,
+                    lambda n: bool(_DAILY_BUTTON_ID_RE.match(_safe_auto_id(n))),
+                    max_depth=4,
+                )
+                is not None
+            ):
                 return ScreenState.DAILY_DAY
             return ScreenState.DAILY_CALENDAR
 
@@ -616,9 +623,11 @@ class SolitaireUI:
         score_text = _text_of("txt_score")
         parsed_score = parse_score_progress(score_text)
         current, target = parsed_score if parsed_score is not None else (None, None)
+        # Spider Score Challenges expose 'Score' via txt_short rather than txt_long.
+        objective_label = _text_of("txt_long") or _text_of("txt_short")
 
         return GameHudInfo(
-            objective_label=_text_of("txt_long"),
+            objective_label=objective_label,
             score_text=score_text,
             difficulty=_text_of("txt_game_difficulty"),
             xp_text=_text_of("txt_xp_amount_1"),
@@ -799,7 +808,7 @@ class SolitaireUI:
             description="LEVEL-UP! modal to close",
         )
 
-    def dismiss_win_and_level_up(self, *, timeout: float = 25.0) -> WinScreenInfo:
+    def dismiss_win_and_level_up(self, *, timeout: float = 35.0) -> WinScreenInfo:
         """Handle optional LEVEL-UP! modal, wait for Continue, and return to the hub."""
         deadline = time.monotonic() + timeout
         captured: WinScreenInfo | None = None

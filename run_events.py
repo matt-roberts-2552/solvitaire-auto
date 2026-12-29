@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from msft_ui import ChallengeTile, ScreenState, SolitaireUI, SolitaireUIError
+from runner_common import (
+    PuzzleOutcome,
+    RunLogger,
+    RunnerConfig,
+    build_solvitaire_client,
+    execute_open_popup_challenge,
+    parse_csv_set,
+    should_skip_tile,
+    write_run_summary,
+)
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Automate Microsoft Solitaire Event challenges from the Events hub or modal."
+    )
+    parser.add_argument(
+        "--only",
+        help="Comma-separated challenge numbers to run (e.g. 3,4,7).",
+    )
+    parser.add_argument("--start-from", type=int, help="Lowest challenge number to include.")
+    parser.add_argument("--end-at", type=int, help="Highest challenge number to include.")
+    parser.add_argument(
+        "--max-challenges",
+        type=int,
+        help="Stop after processing this many attempted challenges.",
+    )
+    parser.add_argument(
+        "--modes",
+        help="Comma-separated allowed game modes (e.g. klondike,spider).",
+    )
+    parser.add_argument(
+        "--skip-types",
+        help="Comma-separated challenge type substrings to skip (e.g. score,stack).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Select tiles, click PLAY!, log parsed Solvitaire commands, and click Cancel.",
+    )
+    parser.add_argument("--base-url", help="Optional override URL for SolvitaireClient.")
+    parser.add_argument("--win-timeout", type=float, default=12.0)
+    parser.add_argument("--dismiss-timeout", type=float, default=35.0)
+    return parser.parse_args()
+
+
+def _parse_number_set(raw: str | None) -> set[int] | None:
+    if not raw:
+        return None
+    numbers: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        numbers.add(int(token))
+    return numbers or None
+
+
+def _build_config(args: argparse.Namespace) -> RunnerConfig:
+    excluded = parse_csv_set(args.skip_types) or frozenset()
+    return RunnerConfig(
+        dry_run=args.dry_run,
+        base_url=args.base_url,
+        win_wait_timeout=args.win_timeout,
+        win_dismiss_timeout=args.dismiss_timeout,
+        allowed_modes=parse_csv_set(args.modes),
+        excluded_types=excluded,
+    )
+
+
+def _ensure_on_event_list(ui: SolitaireUI) -> None:
+    screen = ui.detect_screen()
+    if screen == ScreenState.EVENT_CHALLENGE_LIST:
+        return
+    if screen == ScreenState.EVENTS_HUB:
+        ui.open_event_challenge_list()
+        return
+    raise SolitaireUIError(
+        f"Expected EVENTS_HUB or EVENT_CHALLENGE_LIST, found {screen.value}."
+    )
+
+
+def _filter_event_tiles(
+    tiles: list[ChallengeTile],
+    args: argparse.Namespace,
+    only_nums: set[int] | None,
+    config: RunnerConfig,
+    logger: RunLogger,
+) -> list[int]:
+    targets: list[int] = []
+    for tile in tiles:
+        num = tile.label_number if tile.label_number is not None else tile.index + 1
+        if only_nums is not None and num not in only_nums:
+            continue
+        if args.start_from is not None and num < args.start_from:
+            continue
+        if args.end_at is not None and num > args.end_at:
+            continue
+        skip_reason = should_skip_tile(tile, config)
+        if skip_reason is not None:
+            if not tile.is_completed:
+                logger.log(f"Event #{num}: skipped ({skip_reason})")
+            continue
+        targets.append(num)
+    return targets
+
+
+def _select_and_play_event_tile(
+    ui: SolitaireUI,
+    challenge_num: int,
+) -> tuple[ChallengeTile, ScreenState]:
+    _ensure_on_event_list(ui)
+    tiles = ui.read_event_challenges()
+    tile = next(
+        (
+            t
+            for t in tiles
+            if (t.label_number if t.label_number is not None else t.index + 1) == challenge_num
+        ),
+        None,
+    )
+    if tile is None:
+        raise SolitaireUIError(f"Event challenge #{challenge_num} not found in modal.")
+
+    next_state = ui.select_event_challenge(challenge_num)
+    if next_state != ScreenState.EVENTS_HUB:
+        raise SolitaireUIError(
+            f"Expected return to EVENTS_HUB after selecting #{challenge_num}, got {next_state.value}."
+        )
+
+    ui.wait_until(
+        lambda: ui.read_event_hub().current_challenge_num == challenge_num,
+        timeout=5.0,
+        description=f"Events hub to show Challenge #{challenge_num}",
+    )
+    post_play_state = ui.click_event_play()
+    return tile, post_play_state
+
+
+def main() -> None:
+    args = _parse_args()
+    config = _build_config(args)
+    only_nums = _parse_number_set(args.only)
+    ui = SolitaireUI()
+    logger = RunLogger(Path(__file__).resolve().parent, "events")
+    outcomes: list[PuzzleOutcome] = []
+    started = time.monotonic()
+
+    try:
+        logger.divider("=")
+        logger.log(f"Starting Event runner (dry_run={config.dry_run})")
+        ui.focus()
+        start_screen = ui.detect_screen()
+        logger.log(f"Detected start screen: {start_screen.value}")
+
+        if start_screen not in {ScreenState.EVENTS_HUB, ScreenState.EVENT_CHALLENGE_LIST}:
+            logger.log(
+                "Error: open the Events hub or the 'Choose a challenge' modal first."
+            )
+            sys.exit(1)
+
+        client = build_solvitaire_client(config)
+        _ensure_on_event_list(ui)
+        initial_tiles = ui.read_event_challenges()
+        targets = _filter_event_tiles(initial_tiles, args, only_nums, config, logger)
+        if args.max_challenges is not None:
+            targets = targets[: max(args.max_challenges, 0)]
+
+        logger.log(f"Planned Event challenge(s): {targets}")
+
+        for challenge_num in targets:
+            logger.divider("-")
+            logger.log(f"Event #{challenge_num}: selecting tile and clicking PLAY!...")
+            tile, post_play_state = _select_and_play_event_tile(ui, challenge_num)
+
+            if post_play_state != ScreenState.CHALLENGE_OBJECTIVE:
+                logger.log(
+                    f"Event #{challenge_num}: expected CHALLENGE_OBJECTIVE popup after PLAY!, "
+                    f"got {post_play_state.value}. Stopping for inspection."
+                )
+                break
+
+            outcome = execute_open_popup_challenge(
+                ui,
+                client,
+                label=f"Event #{challenge_num}",
+                tile_mode=tile.game_mode,
+                tile_type=tile.challenge_type,
+                tile_difficulty=tile.difficulty,
+                config=config,
+                logger=logger,
+            )
+            outcomes.append(outcome)
+
+            if outcome.status == "FAILED_TO_WIN":
+                logger.log("Stopping so you can inspect the current board and Solvitaire state.")
+                break
+    except KeyboardInterrupt:
+        logger.log("Interrupted by user (Ctrl+C).")
+    except Exception as exc:
+        logger.log(f"Fatal error: {exc}")
+        raise
+    finally:
+        write_run_summary(logger, outcomes, time.monotonic() - started)
+        logger.close()
+
+
+if __name__ == "__main__":
+    main()
+    
