@@ -14,6 +14,7 @@ from objective_parser import clean_ui_text, parse_score_progress
 DEFAULT_WINDOW_TITLE = "Solitaire & Casual Games"
 WINDOW_CLASS_NAME = "ApplicationFrameWindow"
 CORE_WINDOW_CLASS_NAME = "Windows.UI.Core.CoreWindow"
+DEFAULT_ACTIVATION_MODE = "click_input"  # "click_input" or "invoke"
 
 _CELL_ID_RE = re.compile(r"^cell_(\d+)_(\d+)_4$")
 _DAILY_BUTTON_ID_RE = re.compile(r"^challenge_button_(\d+)_4$")
@@ -28,6 +29,43 @@ _TILE_NAME_RE = re.compile(
     r"(already completed|not completed)",
     re.IGNORECASE,
 )
+
+
+def _restore_and_focus_window(win: Any, core: Any | None = None) -> None:
+    """Restore a minimized UWP frame and push focus to the outer and inner windows."""
+    try:
+        if win.is_minimized():
+            win.restore()
+            time.sleep(0.15)
+    except Exception:
+        pass
+    try:
+        win.set_focus()
+    except Exception:
+        pass
+    if core is not None:
+        try:
+            core.set_focus()
+        except Exception:
+            pass
+
+
+def _activate_control(
+    ctrl: Any,
+    label: str,
+    *,
+    mode: str = DEFAULT_ACTIVATION_MODE,
+) -> str:
+    """Activate an enabled UIA control via mouse click or UIA Invoke."""
+    if mode == "click_input":
+        _click_element_input(ctrl, label)
+        return "click_input"
+    if mode == "invoke":
+        _invoke_element(ctrl, label)
+        return "invoke"
+    raise ValueError(
+        f"Unsupported activation mode: {mode!r} (expected 'click_input' or 'invoke')."
+    )
 
 
 class SolitaireUIError(RuntimeError):
@@ -389,14 +427,75 @@ def _find_in_game_back_button(core: Any) -> Any | None:
     return _find_by_auto_id(bar, "button_back_1", max_depth=2)
 
 
+def _find_calendar_day_element(core: Any, auto_id: str) -> Any | None:
+    """Locate a calendar day cell button by AutoId inside the calendar content panel."""
+    content = _find_by_auto_id(core, "content_tab_content_3", max_depth=4)
+    if content is None:
+        return None
+    return _find_by_auto_id(content, auto_id, max_depth=3)
+
+
+def _click_element_input(ctrl: Any, label: str) -> None:
+    """Send a mouse click to the center of an enabled UIA element with valid bounds."""
+    if not _safe_enabled(ctrl):
+        raise SolitaireUIError(f"Control {label!r} is disabled and cannot be clicked.")
+    try:
+        rect = ctrl.rectangle()
+    except Exception as exc:
+        raise SolitaireUIError(f"Could not read bounds for control {label!r}.") from exc
+    if rect.width() <= 0 or rect.height() <= 0:
+        raise SolitaireUIError(
+            f"Control {label!r} has empty bounds ({rect}) and cannot be clicked."
+        )
+    try:
+        ctrl.click_input()
+    except Exception as exc:
+        raise SolitaireUIError(f"Mouse click failed for control {label!r}.") from exc
+
+
 class SolitaireUI:
     """Object-based UI Automation controller for Microsoft Solitaire Collection."""
 
-    def __init__(self, window_title: str = DEFAULT_WINDOW_TITLE) -> None:
+    def __init__(
+        self,
+        window_title: str = DEFAULT_WINDOW_TITLE,
+        *,
+        activation_mode: str = DEFAULT_ACTIVATION_MODE,
+    ) -> None:
+        if activation_mode not in {"click_input", "invoke"}:
+            raise ValueError(
+                f"Unsupported activation_mode: {activation_mode!r} "
+                "(expected 'click_input' or 'invoke')."
+            )
         self.window_title = window_title
+        self.activation_mode = activation_mode
         self._desktop = Desktop(backend="uia")
 
     def focus(self) -> None:
+        win = self.find_window()
+        core = _find_core_window_child(win)
+        _restore_and_focus_window(win, core)
+
+    def _activate(
+        self,
+        ctrl: Any,
+        label: str,
+        *,
+        mode: str | None = None,
+    ) -> str:
+        chosen_mode = self.activation_mode if mode is None else mode
+        if chosen_mode not in {"click_input", "invoke"}:
+            raise ValueError(
+                f"Unsupported activation mode: {chosen_mode!r} "
+                "(expected 'click_input' or 'invoke')."
+            )
+        if chosen_mode == "click_input":
+            self.focus()
+            time.sleep(0.1)
+        return _activate_control(ctrl, label, mode=chosen_mode)
+        win = self.find_window()
+        core = _find_core_window_child(win)
+        _restore_and_focus_window(win, core)
         win = self.find_window()
         try:
             win.set_focus()
@@ -502,13 +601,13 @@ class SolitaireUI:
         tab = _find_by_auto_id(core, "tab_2_4", max_depth=4)
         if tab is None:
             raise SolitaireUIError("Calendar tab (tab_2_4) not found.")
-        _invoke_element(tab, "Calendar tab")
+        self._activate(tab, "Calendar tab")
         self.wait_until(
             lambda: self.detect_screen() == ScreenState.DAILY_CALENDAR,
             timeout=timeout,
             description="Daily Challenges Calendar view",
         )
-
+        
     def read_calendar_month_year(self) -> tuple[int, int]:
         core = self.core_window()
         date_node = _find_by_auto_id(core, "date", max_depth=5)
@@ -544,7 +643,7 @@ class SolitaireUI:
         btn = _find_by_auto_id(self.core_window(), auto_id, max_depth=5)
         if btn is None:
             raise SolitaireUIError(f"Calendar navigation button ({auto_id}) not found.")
-        _invoke_element(btn, auto_id)
+        self._activate(btn, auto_id)
 
         def _month_changed() -> tuple[int, int] | None:
             current = self.read_calendar_month_year()
@@ -556,18 +655,84 @@ class SolitaireUI:
             description=f"calendar month change ({direction})",
         )
 
-    def select_calendar_day(self, day_num: int, *, timeout: float = 10.0) -> None:
+    def select_calendar_day(
+        self,
+        day_num: int,
+        *,
+        timeout: float = 10.0,
+        retry_interval: float = 2.5,
+        max_attempts: int = 3,
+    ) -> None:
+        self.focus()
+        time.sleep(0.2)
         days = self.read_calendar_days()
         target = next((item for item in days if item.day == day_num), None)
         if target is None:
             raise SolitaireUIError(f"Calendar day {day_num} not found in current month view.")
-        _invoke_element(target.element, target.auto_id)
-        self.wait_until(
-            lambda: self.detect_screen() == ScreenState.DAILY_DAY,
-            timeout=timeout,
-            description=f"Daily Challenges view for day {day_num}",
-        )
 
+        deadline = time.monotonic() + timeout
+        last_state = ScreenState.UNKNOWN
+        last_error = ""
+        methods_tried: list[str] = []
+
+        for attempt in range(1, max_attempts + 1):
+            last_state = self.detect_screen()
+            if last_state == ScreenState.DAILY_DAY:
+                return
+
+            if attempt == 1:
+                btn = target.element
+            else:
+                self.focus()
+                time.sleep(0.15)
+                btn = _find_calendar_day_element(self.core_window(), target.auto_id)
+                if btn is None:
+                    last_state = self.detect_screen()
+                    if last_state == ScreenState.DAILY_DAY:
+                        return
+                    last_error = f"Calendar cell {target.auto_id} not found on retry {attempt}"
+                    time.sleep(0.25)
+                    continue
+
+            if self.activation_mode == "click_input":
+                chosen_mode = "click_input"
+            else:
+                use_fallback_click = attempt == max_attempts and max_attempts > 1
+                chosen_mode = "click_input" if use_fallback_click else "invoke"
+            methods_tried.append(chosen_mode)
+            attempt_failed = False
+            try:
+                self._activate(btn, target.auto_id, mode=chosen_mode)
+            except SolitaireUIError as exc:
+                attempt_failed = True
+                last_error = str(exc)
+
+            if attempt == max_attempts:
+                attempt_deadline = deadline
+            else:
+                wait_slice = 0.5 if attempt_failed else retry_interval
+                attempt_deadline = min(deadline, time.monotonic() + wait_slice)
+
+            while time.monotonic() < attempt_deadline:
+                last_state = self.detect_screen()
+                if last_state == ScreenState.DAILY_DAY:
+                    return
+                time.sleep(0.25)
+
+            if time.monotonic() >= deadline:
+                break
+
+        last_state = self.detect_screen()
+        if last_state == ScreenState.DAILY_DAY:
+            return
+
+        error_note = f", last_error={last_error!r}" if last_error else ""
+        raise SolitaireUIError(
+            f"Timed out after {timeout:.1f}s waiting for Daily Challenges view for day {day_num} "
+            f"(auto_id={target.auto_id}, last_screen={last_state.value}, "
+            f"methods={methods_tried}{error_note})."
+        )
+    
     def read_daily_challenges(self) -> list[ChallengeTile]:
         core = self.core_window()
         content = _find_by_auto_id(core, "content_tab_content_3", max_depth=4)
@@ -609,14 +774,14 @@ class SolitaireUI:
         target = next((item for item in tiles if item.index == index), None)
         if target is None:
             raise SolitaireUIError(f"Daily challenge tile #{index} not found.")
-        _invoke_element(target.element, target.auto_id)
+        self._activate(target.element, target.auto_id)
         self.wait_until(
             lambda: self.detect_screen() == ScreenState.CHALLENGE_OBJECTIVE,
             timeout=timeout,
             description=f"Challenge Objective popup for tile #{index}",
         )
         return self.read_challenge_objective()
-
+    
     # --- Challenge Objective Popup & Active Game ---
 
     def read_challenge_objective(self) -> ChallengeObjectiveInfo:
@@ -659,7 +824,7 @@ class SolitaireUI:
         play_btn = _find_by_auto_id(popup, "button_1", max_depth=3)
         if play_btn is None:
             raise SolitaireUIError("Play button (button_1) not found in popup_0.")
-        _invoke_element(play_btn, "Play (popup_0)")
+        self._activate(play_btn, "Play (popup_0)")
         self.wait_for_board_dealt(timeout=timeout)
 
     def _wait_for_settled_screen(
@@ -688,7 +853,7 @@ class SolitaireUI:
         cancel_btn = _find_by_auto_id(popup, "button_2", max_depth=3)
         if cancel_btn is None:
             raise SolitaireUIError("Cancel button (button_2) not found in popup_0.")
-        _invoke_element(cancel_btn, "Cancel (popup_0)")
+        self._activate(cancel_btn, "Cancel (popup_0)")
         return self._wait_for_settled_screen(
             excluded_states=frozenset({ScreenState.CHALLENGE_OBJECTIVE, ScreenState.UNKNOWN}),
             timeout=timeout,
@@ -769,12 +934,12 @@ class SolitaireUI:
                 if confirm_attempts < max_attempts and (
                     confirm_attempts == 0 or now - last_confirm_at >= retry_interval
                 ):
-                    if confirm_attempts > 0:
+                    if confirm_attempts > 0 and self.activation_mode != "click_input":
                         self.focus()
                     confirm_btn = _find_end_game_confirm_button(self.core_window())
                     if confirm_btn is not None and _safe_enabled(confirm_btn):
                         try:
-                            _invoke_element(confirm_btn, "End Game (confirm dialog)")
+                            self._activate(confirm_btn, "End Game (confirm dialog)")
                         except SolitaireUIError as exc:
                             last_error = str(exc)
                         confirm_attempts += 1
@@ -786,12 +951,12 @@ class SolitaireUI:
                 if back_attempts < max_attempts and (
                     back_attempts == 0 or now - last_back_at >= retry_interval
                 ):
-                    if back_attempts > 0:
+                    if back_attempts > 0 and self.activation_mode != "click_input":
                         self.focus()
                     back_btn = _find_in_game_back_button(self.core_window())
                     if back_btn is not None and _safe_enabled(back_btn):
                         try:
-                            _invoke_element(back_btn, "Back (in-game title bar)")
+                            self._activate(back_btn, "Back (in-game title bar)")
                         except SolitaireUIError as exc:
                             last_error = str(exc)
                         back_attempts += 1
@@ -867,7 +1032,7 @@ class SolitaireUI:
             return self.detect_screen()
 
         assert prev_sig is not None
-        _invoke_element(ok_btn, "OK (Event Award)")
+        self._activate(ok_btn, "OK (Event Award)")
 
         def _cleared_or_replaced() -> bool:
             panel = self._find_event_award_panel()
@@ -881,7 +1046,7 @@ class SolitaireUI:
             description="Event Award popup to close or advance",
         )
         return self.detect_screen()
-
+    
     def open_event_challenge_list(
         self,
         *,
@@ -910,13 +1075,10 @@ class SolitaireUI:
                 continue
             if last_state == ScreenState.EVENTS_HUB and not invoked:
                 btn = _find_by_auto_id(self.core_window(), "button_show_challenges_7", max_depth=3)
-                if btn is None:
+                if btn is None or not _safe_enabled(btn):
                     time.sleep(0.25)
                     continue
-                if not _safe_enabled(btn):
-                    if self.detect_screen() == ScreenState.EVENT_AWARD:
-                        continue
-                _invoke_element(btn, "Challenges (Events hub)")
+                self._activate(btn, "Challenges (Events hub)")
                 invoked = True
             time.sleep(0.25)
 
@@ -968,7 +1130,7 @@ class SolitaireUI:
         target = next((item for item in tiles if item.label_number == challenge_number), None)
         if target is None:
             raise SolitaireUIError(f"Event challenge #{challenge_number} not found.")
-        _invoke_element(target.element, target.auto_id)
+        self._activate(target.element, target.auto_id)
         return self.wait_until(
             lambda: (
                 state
@@ -978,7 +1140,7 @@ class SolitaireUI:
             timeout=timeout,
             description=f"transition after selecting Event challenge #{challenge_number}",
         )
-
+    
     def close_event_challenge_list(self, *, timeout: float = 10.0) -> None:
         modal = _find_by_auto_id(self.core_window(), "content_layout_selector_0", max_depth=3)
         if modal is None:
@@ -986,7 +1148,7 @@ class SolitaireUI:
         close_btn = _find_by_auto_id(modal, "button_close_2", max_depth=3)
         if close_btn is None:
             raise SolitaireUIError("Close button (button_close_2) not found in event modal.")
-        _invoke_element(close_btn, "Close (event modal)")
+        self._activate(close_btn, "Close (event modal)")
         self.wait_until(
             lambda: self.detect_screen() != ScreenState.EVENT_CHALLENGE_LIST,
             timeout=timeout,
@@ -1002,7 +1164,7 @@ class SolitaireUI:
         play_btn = _find_by_auto_id(self.core_window(), "button_play_0", max_depth=3)
         if play_btn is None:
             raise SolitaireUIError("Event PLAY! button (button_play_0) not found.")
-        _invoke_element(play_btn, "PLAY! (Events hub)")
+        self._activate(play_btn, "PLAY! (Events hub)")
 
         last_state = ScreenState.UNKNOWN
         deadline = time.monotonic() + timeout
@@ -1018,7 +1180,7 @@ class SolitaireUI:
             f"Timed out after {timeout:.1f}s waiting for Challenge Objective popup "
             f"after Event PLAY! (last screen={last_state.value})."
         )
-
+    
     # --- Completion & Level-Up Overlays ---
 
     def read_win_screen(self) -> WinScreenInfo:
@@ -1060,7 +1222,7 @@ class SolitaireUI:
         ok_btn = _find_by_auto_id(modal, "button_ok", max_depth=3)
         if ok_btn is None:
             raise SolitaireUIError("OK button (button_ok) not found inside LEVEL-UP! modal.")
-        _invoke_element(ok_btn, "OK (LEVEL-UP!)")
+        self._activate(ok_btn, "OK (LEVEL-UP!)")
         self.wait_until(
             lambda: _find_by_auto_id(self.core_window(), "anim_wrapper_1", max_depth=2) is None,
             timeout=timeout,
@@ -1083,7 +1245,7 @@ class SolitaireUI:
                 if info.has_continue_button:
                     btn = _find_by_auto_id(self.core_window(), "button_continue", max_depth=2)
                     if btn is not None:
-                        _invoke_element(btn, "Continue (Win Screen)")
+                        self._activate(btn, "Continue (Win Screen)")
                         self.wait_until(
                             lambda: self.detect_screen()
                             not in {ScreenState.WIN_SCREEN, ScreenState.LEVEL_UP},
@@ -1096,7 +1258,6 @@ class SolitaireUI:
         raise SolitaireUIError(
             f"Timed out after {timeout:.1f}s waiting to dismiss win/level-up screen."
         )
-
 
 def main() -> None:
     ui = SolitaireUI()
