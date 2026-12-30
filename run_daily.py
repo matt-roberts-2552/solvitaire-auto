@@ -70,6 +70,11 @@ def _parse_args() -> argparse.Namespace:
         help="Stop and leave the board/Solvitaire open when a puzzle fails instead of continuing.",
     )
     parser.add_argument(
+        "--include-completed",
+        action="store_true",
+        help="Ignore completion state and include already-completed days and challenges.",
+    )
+    parser.add_argument(
         "--config",
         type=Path,
         default=DEFAULT_CONFIG_PATH,
@@ -100,6 +105,7 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
         win_dismiss_timeout=args.dismiss_timeout,
         exit_game_timeout=args.exit_timeout,
         stop_on_fail=args.stop_on_fail,
+        include_completed=args.include_completed,
         allowed_modes=parse_csv_set(args.modes),
         excluded_types=excluded,
     )
@@ -203,7 +209,9 @@ def _select_target_days(
         candidates = [
             d.day
             for d in days
-            if not d.is_future and not d.is_completed and start_day <= d.day <= effective_end
+            if not d.is_future
+            and (args.include_completed or not d.is_completed)
+            and start_day <= d.day <= effective_end
         ]
 
     candidates.sort(reverse=args.newest_first)
@@ -218,6 +226,9 @@ def _select_target_days(
         )
     elif effective_end < start_day:
         range_note = f"days {start_day}..{requested_end} (no available days yet)"
+
+    if args.include_completed:
+        range_note = f"{range_note}, include_completed=True"
 
     logger.log(
         f"Calendar {month:02d}/{year} ({range_note}): "
@@ -282,10 +293,11 @@ def _run_day_tiles(
             continue
 
         run_num = len(outcomes) + 1
+        completed_note = " [completed]" if tile.is_completed else ""
         logger.divider("-")
         logger.log(
             f"{label} (run #{run_num}): opening {tile.game_mode} | "
-            f"{tile.challenge_type} | {tile.difficulty}"
+            f"{tile.challenge_type} | {tile.difficulty}{completed_note}"
         )
         ui.open_daily_challenge(tile.index)
         outcome = execute_open_popup_challenge(
@@ -314,7 +326,10 @@ def main() -> None:
 
     try:
         logger.divider("=")
-        logger.log(f"Starting Daily Challenge runner (dry_run={config.dry_run})")
+        logger.log(
+            f"Starting Daily Challenge runner "
+            f"(dry_run={config.dry_run}, include_completed={config.include_completed})"
+        )
         _validate_day_args(args)
         ui.focus()
         start_screen = ui.detect_screen()
@@ -371,7 +386,7 @@ def main() -> None:
     finally:
         write_run_summary(logger, outcomes, time.monotonic() - started)
         logger.close()
-
+        
 
 if __name__ == "__main__":
     main()

@@ -40,6 +40,7 @@ class RunnerConfig:
     allowed_modes: frozenset[str] | None = None
     excluded_types: frozenset[str] = frozenset()
     excluded_mode_types: frozenset[tuple[str, str]] | None = None
+    include_completed: bool = False
 
 
 @dataclass(frozen=True)
@@ -309,7 +310,7 @@ def open_solvitaire_client(
 
 
 def should_skip_tile(tile: ChallengeTile, config: RunnerConfig) -> str | None:
-    if tile.is_completed:
+    if tile.is_completed and not config.include_completed:
         return "already completed"
     mode_lower = tile.game_mode.lower()
     if config.allowed_modes is not None and mode_lower not in config.allowed_modes:
