@@ -61,8 +61,9 @@ class RunnerConfig:
     allowed_modes: frozenset[str] | None = None
     excluded_types: frozenset[str] = frozenset()
     excluded_mode_types: frozenset[tuple[str, str]] | None = None
+    excluded_mode_difficulties: frozenset[tuple[str, str]] | None = None
+    apply_daily_filters: bool = False
     include_completed: bool = False
-
 
 @dataclass(frozen=True)
 class PuzzleOutcome:
@@ -197,38 +198,96 @@ def _load_config_json(config_path: Path) -> dict[str, Any]:
     return loaded
 
 
+def _parse_mode_string_map(
+    raw_value: object,
+    config_path: Path,
+    *,
+    key_name: str,
+    value_label: str,
+    example: str,
+) -> frozenset[tuple[str, str]]:
+    """Parse a JSON mapping of game mode -> list of normalized strings."""
+    if raw_value is None:
+        return frozenset()
+    if not isinstance(raw_value, dict):
+        raise ValueError(
+            f"{key_name} in {config_path} must be a JSON object mapping game mode "
+            f"to a list of {value_label} (e.g. {example})."
+        )
+
+    pairs: set[tuple[str, str]] = set()
+    for raw_mode, raw_items in raw_value.items():
+        if not isinstance(raw_mode, str) or not raw_mode.strip():
+            raise ValueError(
+                f"Invalid game mode key {raw_mode!r} in {key_name} ({config_path})."
+            )
+        if not isinstance(raw_items, list):
+            raise ValueError(
+                f"{key_name}[{raw_mode!r}] in {config_path} must be a list of strings."
+            )
+        mode_norm = raw_mode.strip().lower()
+        for raw_item in raw_items:
+            if not isinstance(raw_item, str) or not raw_item.strip():
+                raise ValueError(
+                    f"Invalid {value_label} entry {raw_item!r} in "
+                    f"{key_name}[{raw_mode!r}] ({config_path})."
+                )
+            pairs.add((mode_norm, raw_item.strip().lower()))
+    return frozenset(pairs)
+
+
 def _parse_skip_mode_types(
     raw_value: object,
     config_path: Path,
 ) -> frozenset[tuple[str, str]]:
     """Parse skip_mode_types mapping (e.g. {'spider': ['score']}) into normalized pairs."""
-    if raw_value is None:
-        return frozenset()
-    if not isinstance(raw_value, dict):
-        raise ValueError(
-            f"skip_mode_types in {config_path} must be a JSON object mapping game mode "
-            'to a list of challenge type substrings (e.g. {"spider": ["score"]}).'
-        )
+    return _parse_mode_string_map(
+        raw_value,
+        config_path,
+        key_name="skip_mode_types",
+        value_label="challenge type substrings",
+        example='{"spider": ["score"]}',
+    )
 
-    pairs: set[tuple[str, str]] = set()
-    for raw_mode, raw_types in raw_value.items():
-        if not isinstance(raw_mode, str) or not raw_mode.strip():
-            raise ValueError(
-                f"Invalid game mode key {raw_mode!r} in skip_mode_types ({config_path})."
-            )
-        if not isinstance(raw_types, list):
-            raise ValueError(
-                f"skip_mode_types[{raw_mode!r}] in {config_path} must be a list of strings."
-            )
-        mode_norm = raw_mode.strip().lower()
-        for raw_type in raw_types:
-            if not isinstance(raw_type, str) or not raw_type.strip():
-                raise ValueError(
-                    f"Invalid challenge type entry {raw_type!r} in "
-                    f"skip_mode_types[{raw_mode!r}] ({config_path})."
-                )
-            pairs.add((mode_norm, raw_type.strip().lower()))
-    return frozenset(pairs)
+
+def _parse_skip_mode_difficulties(
+    raw_value: object,
+    config_path: Path,
+) -> frozenset[tuple[str, str]]:
+    """Parse daily_skip_mode_difficulties into normalized (mode, difficulty) pairs."""
+    return _parse_mode_string_map(
+        raw_value,
+        config_path,
+        key_name="daily_skip_mode_difficulties",
+        value_label="difficulty names (or '*' for all)",
+        example='{"tripeaks": ["easy", "medium", "hard"]}',
+    )
+
+
+def _resolve_skip_mode_difficulties(config: RunnerConfig) -> frozenset[tuple[str, str]]:
+    if config.excluded_mode_difficulties is not None:
+        return config.excluded_mode_difficulties
+    if not config.apply_daily_filters:
+        return frozenset()
+    resolved_path = config.config_path.expanduser().resolve()
+    data = _load_config_json(resolved_path)
+    return _parse_skip_mode_difficulties(
+        data.get("daily_skip_mode_difficulties"),
+        resolved_path,
+    )
+
+
+def _find_mode_difficulty_exclusion(
+    mode_lower: str,
+    difficulty_lower: str,
+    excluded_mode_difficulties: frozenset[tuple[str, str]],
+) -> str | None:
+    """Return 'wildcard' or 'exact' when (mode, difficulty) matches an exclusion rule."""
+    if (mode_lower, "*") in excluded_mode_difficulties:
+        return "wildcard"
+    if (mode_lower, difficulty_lower) in excluded_mode_difficulties:
+        return "exact"
+    return None
 
 
 def _resolve_skip_mode_types(config: RunnerConfig) -> frozenset[tuple[str, str]]:
@@ -346,6 +405,16 @@ def should_skip_tile(tile: ChallengeTile, config: RunnerConfig) -> str | None:
     for excluded_mode, excluded_type in _resolve_skip_mode_types(config):
         if excluded_mode == mode_lower and excluded_type in ctype_lower:
             return f"mode/type excluded ({tile.game_mode} {tile.challenge_type})"
+    difficulty_lower = tile.difficulty.strip().lower()
+    diff_match = _find_mode_difficulty_exclusion(
+        mode_lower,
+        difficulty_lower,
+        _resolve_skip_mode_difficulties(config),
+    )
+    if diff_match == "wildcard":
+        return f"mode excluded ({tile.game_mode})"
+    if diff_match == "exact":
+        return f"mode/difficulty excluded ({tile.game_mode} {tile.difficulty})"
     return None
 
 
@@ -957,7 +1026,7 @@ def write_run_summary(
 
     logger.log(f"Log file: {logger.path}")
     logger.divider("=")
-    
+
 
 def _require_positive_float(
     raw_value: object,

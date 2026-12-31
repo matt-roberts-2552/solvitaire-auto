@@ -118,6 +118,7 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
         include_completed=args.include_completed,
         allowed_modes=parse_csv_set(args.modes),
         excluded_types=excluded,
+        apply_daily_filters=True,
     )
 
 
@@ -440,7 +441,7 @@ def main() -> None:
     finally:
         write_run_summary(logger, outcomes, time.monotonic() - started)
         logger.close()
-               
+
 
 if __name__ == "__main__":
     main()

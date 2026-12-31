@@ -15,6 +15,11 @@
   "exit_game_retry_interval": 2.5,
   "exit_game_max_attempts": 3,
   "skip_mode_types": { "spider": ["score"] },
+  "daily_skip_mode_difficulties": {
+    "klondike": ["*"],
+    "spider": ["*"],
+    "tripeaks": ["easy", "medium", "hard"]
+  },
   "wait_timeout": 900.0,
   "line_ending": "\n"
 }
