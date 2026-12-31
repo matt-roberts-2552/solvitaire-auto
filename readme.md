@@ -17,9 +17,9 @@ Automated runner for **Microsoft Solitaire Collection** (*Solitaire & Casual Gam
   * Supports filtering specific challenge numbers (`--only`, `--start-from`, `--end-at`) and limiting attempts (`--max-challenges`).
   * Automatically detects and dismisses one or more **Event Award** popups (distinguishing them from the challenge picker modal that shares the same UIA `AutoId`).
 * **Resilient Execution & Recovery**
-  * **Live Win-Overlay Monitoring:** Polls the UI for level up and challenge/event complete dialogs upon completing a puzzle and closes them. If `solvitairec.exe` enters a post-solution hamburger-menu loop, it is force-terminated and restarted cleanly for the next puzzle.
+  * **Live Win-Overlay Monitoring:** Polls the UI for challenge/event complete, **LEVEL-UP!**, and **Reward Unlocked!** milestone dialogs (such as new card backs earned from leveling up) upon completing a puzzle and closes them without applying new rewards. If `solvitairec.exe` enters a post-solution hamburger-menu loop, it is force-terminated and restarted cleanly for the next puzzle.
   * **Continue on Failure:** If a puzzle fails or desyncs (e.g., `Stack mismatch`), the runner moves on to the next challenge by default (override with `--stop-on-fail`).
-  * **Live Logging:** Writes timestamped run logs to `logs/<prefix>_<timestamp>.log` and raw `solvitairec.exe` stdout/stderr traces to `logs/solvitaire_<prefix>_<timestamp>.log`.
+  * **Live Logging & Run Summaries:** Writes timestamped run logs to `logs/<prefix>_<timestamp>.log` and live raw `solvitairec.exe` stdout/stderr traces to `logs/solvitaire_<prefix>_<timestamp>.log`. At the end of each run, the log appends a summary with total runtime, completed counts, average runtimes by game mode and challenge type, and a list of excluded (skipped, failed, or timed-out) attempts with reasons. The runtime averages over several months of daily challenge runs were used to determine the most time efficient puzzles to complete for achieving the Gold/Silver/Bronze medals.
 * **Flexible Filtering**
   * Filter by allowed game modes (`--modes`) or excluded challenge types (`--skip-types`) on the command line.
   * Configure mode-specific exclusions in `config.json` via `skip_mode_types` (for example, skipping only **Spider Score Challenges** while allowing all other Score Challenges and Spider challenges).
@@ -79,17 +79,35 @@ pip install pywinauto
 
 ### 4. Configure `config.json`
 
-Create or edit `config.json` in the root of your project folder (next to `run_daily.py` and `run_events.py`). Point `solvitaire_exe_path` to the full path of `solvitairec.exe` on your machine—remember to escape backslashes (`\\`) inside JSON strings:
+Create or edit `config.json` in the root of your project folder (next to `run_daily.py` and `run_events.py`). Point `solvitaire_exe_path` to the full path of `solvitairec.exe` on your machine—remember to escape backslashes (`\\`) inside JSON strings. This default setup is intended for speedrunning Gold Medals for the daily challenge months (slow, time inefficient game modes are skipped). Spider score puzzles have been excluded by default as well; bugs in the `solvitairec.exe` CLI API were found during development which made running those fail most of the time. It is recommended to solve those using the `solvitairec.exe` GUI or using a later version of `solvitairec.exe` where this issue has been patched instead. Modify `daily_skip_mode_difficulties` and `skip_mode_types` if you need to run other modes.
 
 ```json
 {
-  "solvitaire_exe_path": "C:\\path\\to\\Solvitaire\\solvitairec.exe",
+  "solvitaire_exe_path": "D:\\Solvitaire\\solvitairec.exe",
   "trace_level": 5,
+  "working_dir": null,
+  "results_dir": "D:\\source\\solvitaire-auto\\results",
+  "startup_timeout": 30.0,
+  "command_timeout": 30.0,
+  "win_wait_timeout": 12.0,
+  "win_dismiss_timeout": 35.0,
+  "level_up_dismiss_timeout": 10.0,
+  "win_screen_close_timeout": 15.0,
   "win_poll_interval": 1.0,
   "win_overlay_grace_sec": 2.0,
+  "exit_game_timeout": 15.0,
+  "exit_game_retry_interval": 2.5,
+  "exit_game_max_attempts": 3,
   "skip_mode_types": {
     "spider": ["score"]
-  }
+  },
+  "daily_skip_mode_difficulties": {
+    "klondike": ["*"],
+    "spider": ["*"],
+    "tripeaks": ["*"]
+  },
+  "wait_timeout": 900.0,
+  "line_ending": "\n"
 }
 ```
 ---
@@ -183,7 +201,7 @@ Navigate to the **Events Hub** or the **"Choose a challenge"** modal first.
 | `--config <path>` | Path to an alternate `config.json` file (default: `config.json`). |
 | `--exe-path <path>` | Override `solvitaire_exe_path` from `config.json`. |
 | `--win-timeout <sec>` | Seconds to wait for a win overlay after `wait()` returns (default: `12.0`). |
-| `--dismiss-timeout <sec>` | Seconds to wait for win/level-up animations and buttons to clear (default: `35.0`). |
+* `--dismiss-timeout <sec>`: Seconds to wait for win, level-up, and reward popups to clear (default: `35.0`).
 | `--exit-timeout <sec>` | Seconds to wait when exiting a failed puzzle via **Back → End Game** (default: `15.0`). |
 
 #### Example CLI Commands
@@ -214,7 +232,7 @@ python run_events.py --start-from 2 --end-at 5
 * `--config <path>`: Path to an alternate `config.json`.
 * `--exe-path <path>`: Override `solvitaire_exe_path` from `config.json`.
 * `--win-timeout <sec>`: Seconds to wait for a win overlay after `wait()` returns (default: `12.0`).
-* `--dismiss-timeout <sec>`: Seconds to wait for win/level-up animations and buttons to clear (default: `35.0`).
+* `--dismiss-timeout <sec>`: Seconds to wait for win, level-up, and reward popups to clear (default: `35.0`).
 * `--exit-timeout <sec>`: Seconds to wait when exiting a failed puzzle via **Back → End Game** (default: `15.0`).
 
 ---
@@ -227,8 +245,8 @@ python run_events.py --start-from 2 --end-at 5
 * `msft_ui.py` — Windows UI Automation wrapper for Microsoft Solitaire Collection.
 * `solvitaire_client.py` — Subprocess wrapper and config loader for `solvitairec.exe` with tree-kill process management.
 * `objective_parser.py` — Parses UI challenge objective text into Solvitaire API commands.
-* `config.json` — Runtime configuration for executable path, trace level, polling timings, and skip rules.
-* `logs/` — Generated run logs and raw Solvitaire stdout/stderr traces.
+* `config.json` — Runtime configuration for executable path, trace level, overlay/exit timeouts and retries, polling timings, and skip rules.
+* `logs/` — Generated run logs (with end-of-run runtime/failure summaries) and live raw Solvitaire stdout/stderr traces.
 
 ---
 
@@ -236,6 +254,7 @@ python run_events.py --start-from 2 --end-at 5
 
 * **Spider Score Challenges:** In `solvitairec.exe` v5.2.0, sometimes, the CLI does not trigger the `F2` / **End Game** reset dialog required to reset Spider boards cleanly back to the starting score before optimal replay. Skipping `{"spider": ["score"]}` in `config.json` is recommended. This issue is not present when running the solution from the `solvitairec.exe` GUI, only the CLI. This might have been fixed in later versions. There are also some other rare cases where the CLI will get stuck.
 * **Post-Solution Menu Loops:** `solvitairec.exe` v5.2.0 can occasionally continue clicking the top-left hamburger menu after `Challenge Complete` appears. The runner handles this automatically by aborting the process tree once the win overlay persists past `win_overlay_grace_sec` and restarting it for the next puzzle.
+* **Silent Mid-Solve Stalls:** If a puzzle appears hung during solving, the main run log stays quiet until `solvitairec.exe` finishes, hits `wait_timeout`, or exits. Check the matching live trace file (`logs\solvitaire_<prefix>_<timestamp>.log`) for timestamped solver output, or press `Ctrl+C` in `cmd` to stop the run safely.
 
 ## Disclaimers
 
