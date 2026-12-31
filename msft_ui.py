@@ -74,6 +74,7 @@ class SolitaireUIError(RuntimeError):
 
 class ScreenState(str, Enum):
     LEVEL_UP = "LEVEL_UP"
+    REWARD_UNLOCKED = "REWARD_UNLOCKED"
     WIN_SCREEN = "WIN_SCREEN"
     CHALLENGE_OBJECTIVE = "CHALLENGE_OBJECTIVE"
     EVENT_CHALLENGE_LIST = "EVENT_CHALLENGE_LIST"
@@ -84,6 +85,36 @@ class ScreenState(str, Enum):
     EVENTS_HUB = "EVENTS_HUB"
     IN_GAME = "IN_GAME"
     UNKNOWN = "UNKNOWN"
+
+
+_REWARD_UNLOCKED_AUTO_IDS = frozenset(
+    {
+        "text_title",
+        "text_awards_earned",
+        "text_reward_name",
+        "button_1",
+        "button_2",
+    }
+)
+_REWARD_DISMISS_LABELS = (
+    "no thanks",
+    "not now",
+    "later",
+    "skip",
+    "cancel",
+    "dismiss",
+    "close",
+)
+_REWARD_APPLY_LABELS = ("apply", "equip", "use now")
+_POST_WIN_HUB_STATES = frozenset(
+    {
+        ScreenState.DAILY_DAY,
+        ScreenState.DAILY_CALENDAR,
+        ScreenState.EVENTS_HUB,
+        ScreenState.EVENT_CHALLENGE_LIST,
+        ScreenState.EVENT_AWARD,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -378,6 +409,92 @@ def _event_award_signature(panel: Any) -> tuple[tuple[int, ...] | None, str]:
     return _get_runtime_id(panel), title
 
 
+def _find_reward_unlocked_controls(core: Any) -> dict[str, Any] | None:
+    """Return top-level controls for the 'Reward Unlocked!' overlay when visible."""
+    try:
+        top_children = core.children()
+    except Exception:
+        return None
+
+    controls: dict[str, Any] = {}
+    for child in top_children:
+        aid = _safe_auto_id(child)
+        if aid in _REWARD_UNLOCKED_AUTO_IDS:
+            controls.setdefault(aid, child)
+
+    title_node = controls.get("text_title")
+    if title_node is None:
+        return None
+    if "reward unlocked" not in clean_ui_text(_safe_name(title_node)).lower():
+        return None
+
+    if controls.get("text_awards_earned") is None and controls.get("text_reward_name") is None:
+        return None
+    if controls.get("button_2") is None and controls.get("button_1") is None:
+        return None
+    return controls
+
+
+def _reward_unlocked_signature(controls: dict[str, Any]) -> tuple[str, str, str]:
+    """Build a content signature so back-to-back reward popups are distinguishable."""
+
+    def _text(auto_id: str) -> str:
+        node = controls.get(auto_id)
+        return clean_ui_text(_safe_name(node)) if node is not None else ""
+
+    return (
+        _text("text_title"),
+        _text("text_awards_earned"),
+        _text("text_reward_name"),
+    )
+
+
+def _find_reward_dismiss_button(controls: dict[str, Any]) -> tuple[Any | None, str]:
+    """Select the dismiss button ('No Thanks' / secondary) and avoid clicking 'Apply'."""
+    btn2 = controls.get("button_2")
+    btn1 = controls.get("button_1")
+    for btn in (btn2, btn1):
+        if btn is None:
+            continue
+        label = clean_ui_text(_safe_name(btn))
+        if any(token in label.lower() for token in _REWARD_DISMISS_LABELS):
+            return btn, label
+
+    if btn2 is not None:
+        label = clean_ui_text(_safe_name(btn2))
+        return btn2, label or "button_2"
+
+    if btn1 is not None:
+        label = clean_ui_text(_safe_name(btn1))
+        if not any(token in label.lower() for token in _REWARD_APPLY_LABELS):
+            return btn1, label or "button_1"
+
+    return None, ""
+
+
+def _empty_win_screen_info() -> WinScreenInfo:
+    return WinScreenInfo(
+        title="",
+        goal_text="",
+        level_number=None,
+        stats={},
+        has_continue_button=False,
+        has_skip_prompt=False,
+    )
+
+
+def _record_state_transition(
+    seen_states: list[str],
+    state: ScreenState,
+    *,
+    limit: int = 12,
+) -> None:
+    label = state.value
+    if not seen_states or seen_states[-1] != label:
+        if len(seen_states) < limit:
+            seen_states.append(label)
+
+
 def _is_same_event_award(
     current_sig: tuple[tuple[int, ...] | None, str],
     previous_sig: tuple[tuple[int, ...] | None, str],
@@ -548,6 +665,9 @@ class SolitaireUI:
         core = self.core_window()
 
         # Priority order handles overlays sitting above active underlying screens.
+        if _find_reward_unlocked_controls(core) is not None:
+            return ScreenState.REWARD_UNLOCKED
+
         if _find_by_auto_id(core, "anim_wrapper_1", max_depth=2) is not None:
             return ScreenState.LEVEL_UP
 
@@ -921,6 +1041,7 @@ class SolitaireUI:
                 ScreenState.EVENT_AWARD,
                 ScreenState.WIN_SCREEN,
                 ScreenState.LEVEL_UP,
+                ScreenState.REWARD_UNLOCKED,
             }
         )
 
@@ -1229,6 +1350,43 @@ class SolitaireUI:
             description="LEVEL-UP! modal to close",
         )
 
+    def dismiss_reward_unlocked(self, *, timeout: float) -> None:
+        """Click 'No Thanks' (or safe dismiss button) on the 'Reward Unlocked!' modal."""
+        if _find_reward_unlocked_controls(self.core_window()) is None:
+            return
+
+        def _ready_to_click() -> tuple[str, Any, str, tuple[str, str, str] | None] | None:
+            controls = _find_reward_unlocked_controls(self.core_window())
+            if controls is None:
+                return ("gone", None, "", None)
+            btn, btn_label = _find_reward_dismiss_button(controls)
+            if btn is None or not _safe_enabled(btn):
+                return None
+            return ("ready", btn, btn_label, _reward_unlocked_signature(controls))
+
+        status, dismiss_btn, btn_label, prev_sig = self.wait_until(
+            _ready_to_click,
+            timeout=timeout,
+            description="enabled dismiss button on Reward Unlocked! modal",
+        )
+        if status == "gone":
+            return
+
+        assert prev_sig is not None
+        self._activate(dismiss_btn, f"{btn_label} (Reward Unlocked!)")
+
+        def _cleared_or_replaced() -> bool:
+            controls = _find_reward_unlocked_controls(self.core_window())
+            if controls is None:
+                return True
+            return _reward_unlocked_signature(controls) != prev_sig
+
+        self.wait_until(
+            _cleared_or_replaced,
+            timeout=timeout,
+            description="Reward Unlocked! modal to close or advance",
+        )
+
     def dismiss_win_and_level_up(
         self,
         *,
@@ -1236,35 +1394,77 @@ class SolitaireUI:
         level_up_timeout: float,
         win_close_timeout: float,
     ) -> WinScreenInfo:
-        """Handle optional LEVEL-UP! modal, wait for Continue, and return to the hub."""
+        """Handle optional LEVEL-UP! and Reward Unlocked! modals, click Continue, and confirm hub return."""
         deadline = time.monotonic() + timeout
         captured: WinScreenInfo | None = None
+        continue_clicked = False
+        hub_streak = 0
+        level_ups = 0
+        rewards = 0
+        last_state: ScreenState | None = None
+        last_has_continue: bool | None = None
+        seen_states: list[str] = []
 
         while time.monotonic() < deadline:
             state = self.detect_screen()
+            last_state = state
+            _record_state_transition(seen_states, state)
+
+            if state == ScreenState.REWARD_UNLOCKED:
+                hub_streak = 0
+                rewards += 1
+                remaining = max(1.0, deadline - time.monotonic())
+                self.dismiss_reward_unlocked(timeout=min(level_up_timeout, remaining))
+                continue
+
             if state == ScreenState.LEVEL_UP:
+                hub_streak = 0
+                level_ups += 1
                 remaining = max(1.0, deadline - time.monotonic())
                 self.dismiss_level_up(timeout=min(level_up_timeout, remaining))
                 continue
+
             if state == ScreenState.WIN_SCREEN:
+                hub_streak = 0
                 info = self.read_win_screen()
                 captured = info
+                last_has_continue = info.has_continue_button
                 if info.has_continue_button:
                     btn = _find_by_auto_id(self.core_window(), "button_continue", max_depth=2)
                     if btn is not None:
                         self._activate(btn, "Continue (Win Screen)")
+                        continue_clicked = True
                         remaining = max(1.0, deadline - time.monotonic())
-                        self.wait_until(
-                            lambda: self.detect_screen()
-                            not in {ScreenState.WIN_SCREEN, ScreenState.LEVEL_UP},
+                        next_state = self.wait_until(
+                            lambda: (
+                                cur
+                                if (cur := self.detect_screen()) != ScreenState.WIN_SCREEN
+                                else None
+                            ),
                             timeout=min(win_close_timeout, remaining),
                             description="return from Win Screen",
                         )
-                        return captured
+                        last_state = next_state
+                        _record_state_transition(seen_states, next_state)
+                        if next_state in _POST_WIN_HUB_STATES:
+                            hub_streak = 1
+                            time.sleep(0.3)
+                        continue
+            elif state in _POST_WIN_HUB_STATES:
+                hub_streak += 1
+                required_polls = 2 if continue_clicked else 3
+                if hub_streak >= required_polls:
+                    return captured or _empty_win_screen_info()
+            else:
+                hub_streak = 0
+
             time.sleep(0.3)
 
+        last_label = last_state.value if last_state is not None else "None"
         raise SolitaireUIError(
-            f"Timed out after {timeout:.1f}s waiting to dismiss win/level-up screen."
+            f"Timed out after {timeout:.1f}s waiting to dismiss win/level-up/reward screen "
+            f"(last_state={last_label}, seen={seen_states}, continue_clicked={continue_clicked}, "
+            f"has_continue={last_has_continue}, level_ups={level_ups}, rewards={rewards})."
         )
     
 def main() -> None:
@@ -1294,8 +1494,13 @@ def main() -> None:
         print(f"Event modal: {len(tiles)} challenges | incomplete={incomplete}")
     elif screen == ScreenState.EVENT_AWARD:
         print("Event Award popup detected (content_layout_selector_0 + button_ok)")
+    elif screen == ScreenState.REWARD_UNLOCKED:
+        controls = _find_reward_unlocked_controls(ui.core_window())
+        sig = _reward_unlocked_signature(controls) if controls is not None else None
+        print(f"Reward Unlocked popup detected: {sig}")
     elif screen == ScreenState.WIN_SCREEN:
         print(ui.read_win_screen())
+
 
 if __name__ == "__main__":
     main()

@@ -23,7 +23,13 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
 DEFAULT_WIN_POLL_INTERVAL = 1.0
 DEFAULT_WIN_OVERLAY_GRACE_SEC = 2.0
 OVERLAY_RESET_MISSES = 3
-WIN_OVERLAY_STATES = frozenset({ScreenState.LEVEL_UP, ScreenState.WIN_SCREEN})
+WIN_OVERLAY_STATES = frozenset(
+    {
+        ScreenState.LEVEL_UP,
+        ScreenState.REWARD_UNLOCKED,
+        ScreenState.WIN_SCREEN,
+    }
+)
 _REDUNDANT_CHALLENGE_SUFFIX_RE = re.compile(r"\s*-\s*Challenge\s+#\d+$", re.IGNORECASE)
 _LARGE_INT_RE = re.compile(r"(?<![\w.,-])(\d{4,})(?![\w.,-])")
 FAILURE_STATUSES = frozenset(
