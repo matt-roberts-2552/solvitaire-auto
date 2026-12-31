@@ -899,9 +899,9 @@ class SolitaireUI:
     def exit_current_game(
         self,
         *,
-        timeout: float = 15.0,
-        retry_interval: float = 2.5,
-        max_attempts: int = 3,
+        timeout: float,
+        retry_interval: float,
+        max_attempts: int,
     ) -> ScreenState:
         """Exit an active puzzle via Back -> End Game and wait until back on the hub."""
         self.focus()
@@ -1215,7 +1215,7 @@ class SolitaireUI:
             has_skip_prompt=skip_node is not None,
         )
 
-    def dismiss_level_up(self, *, timeout: float = 10.0) -> None:
+    def dismiss_level_up(self, *, timeout: float) -> None:
         modal = _find_by_auto_id(self.core_window(), "anim_wrapper_1", max_depth=2)
         if modal is None:
             return
@@ -1229,7 +1229,13 @@ class SolitaireUI:
             description="LEVEL-UP! modal to close",
         )
 
-    def dismiss_win_and_level_up(self, *, timeout: float = 35.0) -> WinScreenInfo:
+    def dismiss_win_and_level_up(
+        self,
+        *,
+        timeout: float,
+        level_up_timeout: float,
+        win_close_timeout: float,
+    ) -> WinScreenInfo:
         """Handle optional LEVEL-UP! modal, wait for Continue, and return to the hub."""
         deadline = time.monotonic() + timeout
         captured: WinScreenInfo | None = None
@@ -1237,7 +1243,8 @@ class SolitaireUI:
         while time.monotonic() < deadline:
             state = self.detect_screen()
             if state == ScreenState.LEVEL_UP:
-                self.dismiss_level_up(timeout=min(10.0, max(1.0, deadline - time.monotonic())))
+                remaining = max(1.0, deadline - time.monotonic())
+                self.dismiss_level_up(timeout=min(level_up_timeout, remaining))
                 continue
             if state == ScreenState.WIN_SCREEN:
                 info = self.read_win_screen()
@@ -1246,10 +1253,11 @@ class SolitaireUI:
                     btn = _find_by_auto_id(self.core_window(), "button_continue", max_depth=2)
                     if btn is not None:
                         self._activate(btn, "Continue (Win Screen)")
+                        remaining = max(1.0, deadline - time.monotonic())
                         self.wait_until(
                             lambda: self.detect_screen()
                             not in {ScreenState.WIN_SCREEN, ScreenState.LEVEL_UP},
-                            timeout=min(15.0, max(1.0, deadline - time.monotonic())),
+                            timeout=min(win_close_timeout, remaining),
                             description="return from Win Screen",
                         )
                         return captured
@@ -1258,7 +1266,7 @@ class SolitaireUI:
         raise SolitaireUIError(
             f"Timed out after {timeout:.1f}s waiting to dismiss win/level-up screen."
         )
-
+    
 def main() -> None:
     ui = SolitaireUI()
     ui.focus()

@@ -1,6 +1,8 @@
 from __future__ import annotations
+from statistics import fmean
 
 import json
+import re
 import threading
 import time
 from collections import Counter
@@ -22,6 +24,21 @@ DEFAULT_WIN_POLL_INTERVAL = 1.0
 DEFAULT_WIN_OVERLAY_GRACE_SEC = 2.0
 OVERLAY_RESET_MISSES = 3
 WIN_OVERLAY_STATES = frozenset({ScreenState.LEVEL_UP, ScreenState.WIN_SCREEN})
+_REDUNDANT_CHALLENGE_SUFFIX_RE = re.compile(r"\s*-\s*Challenge\s+#\d+$", re.IGNORECASE)
+_LARGE_INT_RE = re.compile(r"(?<![\w.,-])(\d{4,})(?![\w.,-])")
+FAILURE_STATUSES = frozenset(
+    {"FAILED_TO_WIN", "TIMED_OUT", "FAILED_TO_OPEN", "FAILED_TO_DISMISS"}
+)
+
+@dataclass(frozen=True)
+class EndGameTimings:
+    win_wait_timeout: float
+    win_dismiss_timeout: float
+    level_up_dismiss_timeout: float
+    win_screen_close_timeout: float
+    exit_game_timeout: float
+    exit_game_retry_interval: float
+    exit_game_max_attempts: int
 
 
 @dataclass(frozen=True)
@@ -29,11 +46,15 @@ class RunnerConfig:
     dry_run: bool = False
     config_path: Path = DEFAULT_CONFIG_PATH
     exe_path: str | None = None
-    win_wait_timeout: float = 12.0
-    win_dismiss_timeout: float = 35.0
+    win_wait_timeout: float | None = None
+    win_dismiss_timeout: float | None = None
+    level_up_dismiss_timeout: float | None = None
+    win_screen_close_timeout: float | None = None
     score_poll_timeout: float = 2.5
     board_settle_delay: float = 0.4
-    exit_game_timeout: float = 15.0
+    exit_game_timeout: float | None = None
+    exit_game_retry_interval: float | None = None
+    exit_game_max_attempts: int | None = None
     stop_on_fail: bool = False
     win_poll_interval: float | None = None
     win_overlay_grace_sec: float | None = None
@@ -288,6 +309,9 @@ def open_solvitaire_client(
         yield None
         return
 
+    # Fail fast before launching solvitairec.exe if required timeout keys are missing/invalid.
+    resolve_end_game_timings(config)
+
     from solvitaire_client import SolvitaireClient
 
     solv_cfg = _build_solvitaire_config(config)
@@ -515,7 +539,9 @@ def _handle_failed_solve(
     started: float,
     full_note: str,
     config: RunnerConfig,
+    end_timings: EndGameTimings,
     logger: RunLogger,
+    run_started: float | None = None,
 ) -> PuzzleOutcome:
     """Abort stuck solver and exit back to the hub/day view unless stop_on_fail is set."""
     logger.log(f"  Did not reach win screen after solve ({full_note}).")
@@ -534,12 +560,26 @@ def _handle_failed_solve(
             returned_to_hub=False,
         )
 
-    logger.log("  Aborting solvitairec.exe and exiting failed puzzle...")
+    logger.log(
+        f"  Aborting solvitairec.exe and exiting failed puzzle "
+        f"(timeout={end_timings.exit_game_timeout:.1f}s, "
+        f"retry={end_timings.exit_game_retry_interval:.1f}s, "
+        f"max_attempts={end_timings.exit_game_max_attempts})..."
+    )
     client.abort()
+    exit_started = time.monotonic()
     try:
-        landed_state = ui.exit_current_game(timeout=config.exit_game_timeout)
+        landed_state = ui.exit_current_game(
+            timeout=end_timings.exit_game_timeout,
+            retry_interval=end_timings.exit_game_retry_interval,
+            max_attempts=end_timings.exit_game_max_attempts,
+        )
     except SolitaireUIError as exc:
-        logger.log(f"  Warning: failed to exit puzzle back to hub ({exc}).")
+        exit_elapsed_s = time.monotonic() - exit_started
+        logger.log(
+            f"  Warning: failed to exit puzzle back to hub after "
+            f"{format_duration(exit_elapsed_s)} ({exc})."
+        )
         return PuzzleOutcome(
             label=label,
             game_mode=game_mode,
@@ -552,17 +592,52 @@ def _handle_failed_solve(
             notes=f"{full_note}; exit_error={exc}",
             returned_to_hub=False,
         )
+    exit_elapsed_s = time.monotonic() - exit_started
 
     if landed_state in WIN_OVERLAY_STATES:
         logger.log(
-            f"  Detected late {landed_state.value} while exiting; dismissing win overlays..."
+            f"  Detected late {landed_state.value} while exiting "
+            f"(exit took {format_duration(exit_elapsed_s)}); dismissing win overlays "
+            f"(total={end_timings.win_dismiss_timeout:.1f}s, "
+            f"level_up={end_timings.level_up_dismiss_timeout:.1f}s, "
+            f"win_close={end_timings.win_screen_close_timeout:.1f}s)..."
         )
-        win_info = ui.dismiss_win_and_level_up(timeout=config.win_dismiss_timeout)
+        dismiss_started = time.monotonic()
+        try:
+            win_info = ui.dismiss_win_and_level_up(
+                timeout=end_timings.win_dismiss_timeout,
+                level_up_timeout=end_timings.level_up_dismiss_timeout,
+                win_close_timeout=end_timings.win_screen_close_timeout,
+            )
+        except SolitaireUIError as exc:
+            dismiss_elapsed_s = time.monotonic() - dismiss_started
+            elapsed = time.monotonic() - started
+            status = "TIMED_OUT" if "timed out" in str(exc).lower() else "FAILED_TO_DISMISS"
+            logger.log(
+                f"  Failed to dismiss late win overlays after "
+                f"{format_duration(dismiss_elapsed_s)}: {exc}"
+            )
+            return PuzzleOutcome(
+                label=label,
+                game_mode=game_mode,
+                challenge_type=tile_type,
+                difficulty=difficulty,
+                goal_text=goal_text,
+                api_command=api_cmd,
+                status=status,
+                elapsed_s=elapsed,
+                notes=f"late_{landed_state.value.lower()}; dismiss_error={exc}",
+                returned_to_hub=False,
+            )
+
+        dismiss_elapsed_s = time.monotonic() - dismiss_started
         elapsed = time.monotonic() - started
         points = win_info.stats.get("Points Earned", "n/a")
+        logger.log(f"  Dismissed late win overlays in {format_duration(dismiss_elapsed_s)}")
         logger.log(
-            f"  Completed (late win) in {elapsed:.1f}s | level={win_info.level_number} | "
-            f"points={points}"
+            f"  Completed (late win) in {format_duration(elapsed)}"
+            f"{_format_total_runtime_suffix(run_started)} | "
+            f"level={win_info.level_number} | points={points}"
         )
         return PuzzleOutcome(
             label=label,
@@ -578,7 +653,10 @@ def _handle_failed_solve(
             returned_to_hub=True,
         )
 
-    logger.log(f"  Exited failed puzzle to {landed_state.value}; continuing run.")
+    logger.log(
+        f"  Exited failed puzzle to {landed_state.value} in "
+        f"{format_duration(exit_elapsed_s)}; continuing run."
+    )
     return PuzzleOutcome(
         label=label,
         game_mode=game_mode,
@@ -599,7 +677,7 @@ def should_stop_after_outcome(
     logger: RunLogger,
 ) -> bool:
     """Return True when the runner should halt after this puzzle outcome."""
-    if outcome.status != "FAILED_TO_WIN":
+    if outcome.status not in FAILURE_STATUSES:
         return False
     if config.stop_on_fail:
         logger.log("Stopping due to --stop-on-fail.")
@@ -620,9 +698,11 @@ def execute_open_popup_challenge(
     tile_difficulty: str,
     config: RunnerConfig,
     logger: RunLogger,
+    puzzle_started: float | None = None,
+    run_started: float | None = None,
 ) -> PuzzleOutcome:
     """Parse popup_0, optionally dry-run, play board, monitor Solvitaire, and clear win modals."""
-    started = time.monotonic()
+    started = time.monotonic() if puzzle_started is None else puzzle_started
     objective = ui.read_challenge_objective()
     game_mode = objective.game_mode or tile_mode
     difficulty = objective.difficulty or tile_difficulty
@@ -635,7 +715,10 @@ def execute_open_popup_challenge(
     try:
         parsed = parse_objective(objective.goal_text)
     except ObjectiveParseError as exc:
-        logger.log(f"  Skipping unparseable objective: {exc}")
+        open_elapsed_s = time.monotonic() - started
+        logger.log(
+            f"  Skipping unparseable objective after {format_duration(open_elapsed_s)}: {exc}"
+        )
         ui.click_objective_cancel()
         return PuzzleOutcome(
             label=label,
@@ -649,11 +732,19 @@ def execute_open_popup_challenge(
             notes=str(exc),
         )
 
+    open_elapsed_s = time.monotonic() - started
+    logger.log(f"  Opened & parsed objective in {format_duration(open_elapsed_s)}")
+
     if config.dry_run:
         preview_cmd = parsed.to_api_command(start_score=0)
         suffix = " (start_score read after deal)" if parsed.needs_board_start_score else ""
         logger.log(f"  [DRY RUN] Would send: {preview_cmd}{suffix}")
         ui.click_objective_cancel()
+        elapsed = time.monotonic() - started
+        logger.log(
+            f"  [DRY RUN] Finished in {format_duration(elapsed)}"
+            f"{_format_total_runtime_suffix(run_started)}"
+        )
         return PuzzleOutcome(
             label=label,
             game_mode=game_mode,
@@ -662,13 +753,15 @@ def execute_open_popup_challenge(
             goal_text=objective.goal_text,
             api_command=preview_cmd,
             status="DRY_RUN",
-            elapsed_s=time.monotonic() - started,
+            elapsed_s=elapsed,
         )
 
     assert client is not None
     poll_interval, overlay_grace_sec = _resolve_monitor_timings(config)
-    _ensure_client_running(client, logger)
+    end_timings = resolve_end_game_timings(config)
 
+    deal_started = time.monotonic()
+    _ensure_client_running(client, logger)
     ui.click_objective_play()
     if config.board_settle_delay > 0:
         time.sleep(config.board_settle_delay)
@@ -676,8 +769,10 @@ def execute_open_popup_challenge(
     start_score = read_start_score(ui, parsed, config, logger)
     api_cmd = parsed.to_api_command(start_score=start_score)
     logger.log(f"  Sending to Solvitaire: {api_cmd}")
-
     parsed.apply_to_client(client, start_score=start_score)
+    deal_elapsed_s = time.monotonic() - deal_started
+    logger.log(f"  Board ready & commands applied in {format_duration(deal_elapsed_s)}")
+
     logger.log(
         f"  Running solve() with win-overlay monitor "
         f"(poll={poll_interval:.1f}s, grace={overlay_grace_sec:.1f}s)..."
@@ -693,21 +788,27 @@ def execute_open_popup_challenge(
     completion_note = ""
     if monitor.aborted_on_overlay is not None:
         logger.log(
-            f"  solve() aborted after {monitor.elapsed_s:.1f}s on persistent "
+            f"  solve() aborted after {format_duration(monitor.elapsed_s)} on persistent "
             f"{monitor.aborted_on_overlay.value} | "
             f"solve={_summarize_raw_output(monitor.solve_res.raw)!r}"
         )
         completion_note = f"aborted_on_{monitor.aborted_on_overlay.value.lower()}"
     else:
         logger.log(
-            f"  wait() returned after {monitor.elapsed_s:.1f}s | "
+            f"  wait() returned after {format_duration(monitor.elapsed_s)} | "
             f"solve={_summarize_raw_output(monitor.solve_res.raw)!r} | "
             f"wait={_summarize_raw_output(monitor.wait_res.raw)!r} | "
             f"status={monitor.final_status.status.value} "
             f"(pause_mode={monitor.final_status.pause_mode})"
         )
-        overlay = wait_for_win_overlay(ui, config.win_wait_timeout)
+        win_wait_started = time.monotonic()
+        overlay = wait_for_win_overlay(ui, end_timings.win_wait_timeout)
+        win_wait_elapsed_s = time.monotonic() - win_wait_started
         if overlay is None:
+            logger.log(
+                f"  Win overlay wait timed out after {format_duration(win_wait_elapsed_s)} "
+                f"(timeout={end_timings.win_wait_timeout:.1f}s)"
+            )
             hud_note = ""
             try:
                 hud = ui.read_game_hud()
@@ -731,18 +832,61 @@ def execute_open_popup_challenge(
                 started=started,
                 full_note=full_note,
                 config=config,
+                end_timings=end_timings,
                 logger=logger,
+                run_started=run_started,
             )
+        logger.log(
+            f"  Detected {overlay.value} after {format_duration(win_wait_elapsed_s)}"
+        )
 
     logger.log(
-        f"  Dismissing win/level-up overlays (timeout={config.win_dismiss_timeout:.1f}s "
-        "for animations and buttons)..."
+        f"  Dismissing win/level-up overlays "
+        f"(total={end_timings.win_dismiss_timeout:.1f}s, "
+        f"level_up={end_timings.level_up_dismiss_timeout:.1f}s, "
+        f"win_close={end_timings.win_screen_close_timeout:.1f}s)..."
     )
-    win_info = ui.dismiss_win_and_level_up(timeout=config.win_dismiss_timeout)
+    dismiss_started = time.monotonic()
+    try:
+        win_info = ui.dismiss_win_and_level_up(
+            timeout=end_timings.win_dismiss_timeout,
+            level_up_timeout=end_timings.level_up_dismiss_timeout,
+            win_close_timeout=end_timings.win_screen_close_timeout,
+        )
+    except SolitaireUIError as exc:
+        dismiss_elapsed_s = time.monotonic() - dismiss_started
+        elapsed = time.monotonic() - started
+        status = "TIMED_OUT" if "timed out" in str(exc).lower() else "FAILED_TO_DISMISS"
+        logger.log(
+            f"  Failed to dismiss win/level-up overlays after "
+            f"{format_duration(dismiss_elapsed_s)}: {exc}"
+        )
+        note = (
+            f"{completion_note}; dismiss_error={exc}"
+            if completion_note
+            else f"dismiss_error={exc}"
+        )
+        return PuzzleOutcome(
+            label=label,
+            game_mode=game_mode,
+            challenge_type=tile_type,
+            difficulty=difficulty,
+            goal_text=objective.goal_text,
+            api_command=api_cmd,
+            status=status,
+            elapsed_s=elapsed,
+            notes=note,
+            returned_to_hub=False,
+        )
+
+    dismiss_elapsed_s = time.monotonic() - dismiss_started
     elapsed = time.monotonic() - started
     points = win_info.stats.get("Points Earned", "n/a")
+    logger.log(f"  Dismissed win/level-up overlays in {format_duration(dismiss_elapsed_s)}")
     logger.log(
-        f"  Completed in {elapsed:.1f}s | level={win_info.level_number} | points={points}"
+        f"  Completed in {format_duration(elapsed)}"
+        f"{_format_total_runtime_suffix(run_started)} | "
+        f"level={win_info.level_number} | points={points}"
     )
     return PuzzleOutcome(
         label=label,
@@ -766,12 +910,259 @@ def write_run_summary(
     logger.divider("=")
     counts = Counter(item.status for item in outcomes)
     summary = ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "none"
-    logger.log(f"Run finished in {total_elapsed_s:.1f}s | {len(outcomes)} puzzle(s) | {summary}")
-    for item in outcomes:
-        note = f" | {item.notes}" if item.notes else ""
-        logger.log(
-            f"  {item.label}: {item.status} ({item.elapsed_s:.1f}s) | "
-            f"{item.game_mode} {item.challenge_type} | {item.api_command or item.goal_text}{note}"
-        )
+    logger.log(
+        f"Grand total runtime: {format_duration(total_elapsed_s)} | "
+        f"{len(outcomes)} puzzle(s) | {summary}"
+    )
+
+    grouped, excluded = _group_outcomes_for_summary(outcomes)
+
+    logger.log("Average Runtime by Game Mode (completed only):")
+    if not grouped:
+        logger.log("  (none)")
+    else:
+        for mode_key in sorted(grouped):
+            mode_bucket = grouped[mode_key]
+            avg_text = _format_avg_header(
+                mode_bucket["completed_times"],
+                mode_bucket["excluded_count"],
+            )
+            logger.log(f"  {mode_bucket['display']}: {avg_text}")
+
+    logger.log("Runtimes by Game Mode and Challenge (completed runs averaged):")
+    if not grouped:
+        logger.log("  (none)")
+    else:
+        for mode_key in sorted(grouped):
+            mode_bucket = grouped[mode_key]
+            logger.log(f"  {mode_bucket['display']}")
+            for type_key in sorted(mode_bucket["challenges"]):
+                type_bucket = mode_bucket["challenges"][type_key]
+                avg_text = _format_avg_header(
+                    type_bucket["completed_times"],
+                    len(type_bucket["excluded_items"]),
+                )
+                logger.log(f"    {type_bucket['display']}: {avg_text}")
+                for item in type_bucket["completed_items"]:
+                    logger.log(_format_summary_entry_line(item))
+                for item in type_bucket["excluded_items"]:
+                    logger.log(_format_summary_entry_line(item))
+
+    logger.log("Excluded Attempts (Failed / Skipped / Timed Out):")
+    if not excluded:
+        logger.log("  (none)")
+    else:
+        for item in excluded:
+            logger.log(_format_excluded_line(item))
+
     logger.log(f"Log file: {logger.path}")
     logger.divider("=")
+    
+
+def _require_positive_float(
+    raw_value: object,
+    field_name: str,
+    config_path: Path,
+) -> float:
+    if raw_value is None:
+        raise ValueError(f"Missing required config key {field_name!r} in {config_path}.")
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        raise ValueError(f"{field_name} must be a number, got {type(raw_value).__name__}.")
+    value = float(raw_value)
+    if value <= 0:
+        raise ValueError(f"{field_name} must be > 0, got {value}.")
+    return value
+
+
+def _require_positive_int(
+    raw_value: object,
+    field_name: str,
+    config_path: Path,
+) -> int:
+    if raw_value is None:
+        raise ValueError(f"Missing required config key {field_name!r} in {config_path}.")
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int):
+        raise ValueError(f"{field_name} must be an integer, got {type(raw_value).__name__}.")
+    if raw_value < 1:
+        raise ValueError(f"{field_name} must be >= 1, got {raw_value}.")
+    return raw_value
+
+
+def resolve_end_game_timings(config: RunnerConfig) -> EndGameTimings:
+    """Load end-game, overlay-dismiss, and exit settings from config.json with optional overrides."""
+    resolved_path = config.config_path.expanduser().resolve()
+    data = _load_config_json(resolved_path)
+
+    def _pick(override: Any, key: str) -> Any:
+        return override if override is not None else data.get(key)
+
+    return EndGameTimings(
+        win_wait_timeout=_require_positive_float(
+            _pick(config.win_wait_timeout, "win_wait_timeout"),
+            "win_wait_timeout",
+            resolved_path,
+        ),
+        win_dismiss_timeout=_require_positive_float(
+            _pick(config.win_dismiss_timeout, "win_dismiss_timeout"),
+            "win_dismiss_timeout",
+            resolved_path,
+        ),
+        level_up_dismiss_timeout=_require_positive_float(
+            _pick(config.level_up_dismiss_timeout, "level_up_dismiss_timeout"),
+            "level_up_dismiss_timeout",
+            resolved_path,
+        ),
+        win_screen_close_timeout=_require_positive_float(
+            _pick(config.win_screen_close_timeout, "win_screen_close_timeout"),
+            "win_screen_close_timeout",
+            resolved_path,
+        ),
+        exit_game_timeout=_require_positive_float(
+            _pick(config.exit_game_timeout, "exit_game_timeout"),
+            "exit_game_timeout",
+            resolved_path,
+        ),
+        exit_game_retry_interval=_require_positive_float(
+            _pick(config.exit_game_retry_interval, "exit_game_retry_interval"),
+            "exit_game_retry_interval",
+            resolved_path,
+        ),
+        exit_game_max_attempts=_require_positive_int(
+            _pick(config.exit_game_max_attempts, "exit_game_max_attempts"),
+            "exit_game_max_attempts",
+            resolved_path,
+        ),
+    )
+
+
+def format_duration(seconds: float) -> str:
+    """Format seconds as Xs, Xm XX.Xs, or Xh XXm XX.Xs without 60.0s rounding rollover."""
+    total_tenths = max(0, round(seconds * 10))
+    hours, rem = divmod(total_tenths, 36000)
+    minutes, tenths = divmod(rem, 600)
+    secs = tenths / 10.0
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:04.1f}s"
+    if minutes > 0:
+        return f"{minutes}m {secs:04.1f}s"
+    return f"{secs:.1f}s"
+
+
+def _format_total_runtime_suffix(run_started: float | None) -> str:
+    if run_started is None:
+        return ""
+    return f" | Total runtime: {format_duration(time.monotonic() - run_started)}"
+
+
+def _normalize_group_label(raw_value: str, fallback: str) -> tuple[str, str]:
+    cleaned = " ".join(raw_value.split())
+    if not cleaned:
+        return fallback.lower(), fallback
+    return cleaned.lower(), cleaned
+
+
+def _format_outcome_runtime(item: PuzzleOutcome) -> str:
+    if item.status == "SKIPPED" and item.elapsed_s <= 0:
+        return "not run"
+    return format_duration(item.elapsed_s)
+
+
+def _format_excluded_tag(item: PuzzleOutcome) -> str:
+    if item.notes:
+        return f"{item.status} - excluded: {item.notes}"
+    return f"{item.status} - excluded"
+
+
+def _format_avg_header(completed_times: list[float], excluded_count: int) -> str:
+    if not completed_times:
+        excl = f"; {excluded_count} excluded" if excluded_count else ""
+        return f"n/a (0 completed{excl})"
+    avg_s = fmean(completed_times)
+    count = len(completed_times)
+    game_word = "game" if count == 1 else "games"
+    excl = f"; {excluded_count} excluded" if excluded_count else ""
+    return f"avg {format_duration(avg_s)} ({count} {game_word}{excl})"
+
+
+def _group_outcomes_for_summary(
+    outcomes: list[PuzzleOutcome],
+) -> tuple[dict[str, dict[str, Any]], list[PuzzleOutcome]]:
+    """Group outcomes by normalized game mode, then challenge category."""
+    grouped: dict[str, dict[str, Any]] = {}
+    excluded: list[PuzzleOutcome] = []
+
+    for item in outcomes:
+        mode_key, mode_display = _normalize_group_label(item.game_mode, "Unknown Mode")
+        type_key, type_display = _normalize_group_label(item.challenge_type, "Unknown Challenge")
+
+        mode_bucket = grouped.setdefault(
+            mode_key,
+            {
+                "display": mode_display,
+                "completed_times": [],
+                "excluded_count": 0,
+                "challenges": {},
+            },
+        )
+        type_bucket = mode_bucket["challenges"].setdefault(
+            type_key,
+            {
+                "display": type_display,
+                "completed_items": [],
+                "completed_times": [],
+                "excluded_items": [],
+            },
+        )
+
+        if item.status == "COMPLETED":
+            mode_bucket["completed_times"].append(item.elapsed_s)
+            type_bucket["completed_items"].append(item)
+            type_bucket["completed_times"].append(item.elapsed_s)
+        else:
+            mode_bucket["excluded_count"] += 1
+            type_bucket["excluded_items"].append(item)
+            excluded.append(item)
+
+    return grouped, excluded
+
+
+def _format_excluded_line(item: PuzzleOutcome) -> str:
+    detail = item.api_command or item.goal_text
+    parts = [
+        f"{item.status} ({_format_outcome_runtime(item)})",
+        f"{item.game_mode} {item.challenge_type}".strip(),
+    ]
+    if detail:
+        parts.append(detail)
+    if item.notes:
+        parts.append(item.notes)
+    return f"  {item.label}: " + " | ".join(parts)
+
+
+def _format_summary_label(label: str) -> str:
+    """Drop redundant ' - Challenge #N' from Daily Challenge labels; keep Event #N intact."""
+    return _REDUNDANT_CHALLENGE_SUFFIX_RE.sub("", label).strip()
+
+
+def _format_large_integers(text: str) -> str:
+    """Add thousands separators to standalone 4+ digit integers (e.g., 35000 -> 35,000)."""
+    return _LARGE_INT_RE.sub(lambda match: f"{int(match.group(1)):,}", text)
+
+
+def _format_puzzle_requirement(item: PuzzleOutcome) -> str:
+    """Return the formatted requirement string from api_command (falling back to goal_text)."""
+    raw = " ".join((item.api_command or item.goal_text).split())
+    if not raw:
+        return ""
+    return _format_large_integers(raw)
+
+
+def _format_summary_entry_line(item: PuzzleOutcome) -> str:
+    """Format one run entry under Runtimes by Game Mode and Challenge."""
+    base_label = _format_summary_label(item.label)
+    runtime_text = _format_outcome_runtime(item)
+    requirement = _format_puzzle_requirement(item)
+    req_suffix = f" | {requirement}" if requirement else ""
+    if item.status == "COMPLETED":
+        return f"      - {base_label}: {runtime_text}{req_suffix}"
+    return f"      - {base_label}: {runtime_text}{req_suffix} [{_format_excluded_tag(item)}]"

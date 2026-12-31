@@ -84,13 +84,23 @@ def _parse_args() -> argparse.Namespace:
         "--exe-path",
         help="Optional override path to solvitairec.exe (overrides config.json).",
     )
-    parser.add_argument("--win-timeout", type=float, default=12.0)
-    parser.add_argument("--dismiss-timeout", type=float, default=35.0)
+    parser.add_argument(
+        "--win-timeout",
+        type=float,
+        default=None,
+        help="Optional override for win_wait_timeout in config.json.",
+    )
+    parser.add_argument(
+        "--dismiss-timeout",
+        type=float,
+        default=None,
+        help="Optional override for win_dismiss_timeout in config.json.",
+    )
     parser.add_argument(
         "--exit-timeout",
         type=float,
-        default=15.0,
-        help="Seconds to wait when exiting a failed puzzle via Back -> End Game.",
+        default=None,
+        help="Optional override for exit_game_timeout in config.json.",
     )
     return parser.parse_args()
 
@@ -109,6 +119,10 @@ def _build_config(args: argparse.Namespace) -> RunnerConfig:
         allowed_modes=parse_csv_set(args.modes),
         excluded_types=excluded,
     )
+
+
+def _count_attempted_outcomes(outcomes: list[PuzzleOutcome]) -> int:
+    return sum(1 for item in outcomes if item.status != "SKIPPED")
 
 
 def _validate_day_args(args: argparse.Namespace) -> None:
@@ -263,12 +277,14 @@ def _run_day_tiles(
     logger: RunLogger,
     outcomes: list[PuzzleOutcome],
     max_challenges: int | None,
+    run_started: float,
 ) -> bool:
     """Run remaining tiles on the current day view. Returns False to halt early."""
     attempted_indices: set[int] = set()
 
     while True:
-        if max_challenges is not None and len(outcomes) >= max_challenges:
+        attempted_count = _count_attempted_outcomes(outcomes)
+        if max_challenges is not None and attempted_count >= max_challenges:
             logger.log(f"Reached --max-challenges={max_challenges}; stopping.")
             return False
 
@@ -290,16 +306,50 @@ def _run_day_tiles(
 
         if skip_reason is not None:
             logger.log(f"{label}: skipped ({skip_reason})")
+            outcomes.append(
+                PuzzleOutcome(
+                    label=label,
+                    game_mode=tile.game_mode,
+                    challenge_type=tile.challenge_type,
+                    difficulty=tile.difficulty,
+                    goal_text="",
+                    api_command="",
+                    status="SKIPPED",
+                    elapsed_s=0.0,
+                    notes=skip_reason,
+                )
+            )
             continue
 
-        run_num = len(outcomes) + 1
+        run_num = attempted_count + 1
         completed_note = " [completed]" if tile.is_completed else ""
         logger.divider("-")
         logger.log(
             f"{label} (run #{run_num}): opening {tile.game_mode} | "
             f"{tile.challenge_type} | {tile.difficulty}{completed_note}"
         )
-        ui.open_daily_challenge(tile.index)
+
+        puzzle_started = time.monotonic()
+        try:
+            ui.open_daily_challenge(tile.index)
+        except SolitaireUIError as exc:
+            status = "TIMED_OUT" if "timed out" in str(exc).lower() else "FAILED_TO_OPEN"
+            outcomes.append(
+                PuzzleOutcome(
+                    label=label,
+                    game_mode=tile.game_mode,
+                    challenge_type=tile.challenge_type,
+                    difficulty=tile.difficulty,
+                    goal_text="",
+                    api_command="",
+                    status=status,
+                    elapsed_s=time.monotonic() - puzzle_started,
+                    notes=str(exc),
+                    returned_to_hub=False,
+                )
+            )
+            raise
+
         outcome = execute_open_popup_challenge(
             ui,
             client,
@@ -309,12 +359,14 @@ def _run_day_tiles(
             tile_difficulty=tile.difficulty,
             config=config,
             logger=logger,
+            puzzle_started=puzzle_started,
+            run_started=run_started,
         )
         outcomes.append(outcome)
 
         if should_stop_after_outcome(outcome, config, logger):
             return False
-
+        
 
 def main() -> None:
     args = _parse_args()
@@ -353,6 +405,7 @@ def main() -> None:
                     logger=logger,
                     outcomes=outcomes,
                     max_challenges=args.max_challenges,
+                    run_started=started,
                 )
             return
 
@@ -375,6 +428,7 @@ def main() -> None:
                     logger=logger,
                     outcomes=outcomes,
                     max_challenges=args.max_challenges,
+                    run_started=started,
                 )
                 if not keep_going:
                     break
@@ -386,7 +440,7 @@ def main() -> None:
     finally:
         write_run_summary(logger, outcomes, time.monotonic() - started)
         logger.close()
-        
+               
 
 if __name__ == "__main__":
     main()

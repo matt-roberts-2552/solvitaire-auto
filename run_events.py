@@ -63,13 +63,23 @@ def _parse_args() -> argparse.Namespace:
         "--exe-path",
         help="Optional override path to solvitairec.exe (overrides config.json).",
     )
-    parser.add_argument("--win-timeout", type=float, default=12.0)
-    parser.add_argument("--dismiss-timeout", type=float, default=35.0)
+    parser.add_argument(
+        "--win-timeout",
+        type=float,
+        default=None,
+        help="Optional override for win_wait_timeout in config.json.",
+    )
+    parser.add_argument(
+        "--dismiss-timeout",
+        type=float,
+        default=None,
+        help="Optional override for win_dismiss_timeout in config.json.",
+    )
     parser.add_argument(
         "--exit-timeout",
         type=float,
-        default=15.0,
-        help="Seconds to wait when exiting a failed puzzle via Back -> End Game.",
+        default=None,
+        help="Optional override for exit_game_timeout in config.json.",
     )
     return parser.parse_args()
 
@@ -187,8 +197,9 @@ def _filter_event_tiles(
     only_nums: set[int] | None,
     config: RunnerConfig,
     logger: RunLogger,
-) -> list[int]:
+) -> tuple[list[int], list[PuzzleOutcome]]:
     targets: list[int] = []
+    skipped: list[PuzzleOutcome] = []
     for tile in tiles:
         num = tile.label_number if tile.label_number is not None else tile.index + 1
         if only_nums is not None and num not in only_nums:
@@ -201,9 +212,22 @@ def _filter_event_tiles(
         if skip_reason is not None:
             if not tile.is_completed:
                 logger.log(f"Event #{num}: skipped ({skip_reason})")
+                skipped.append(
+                    PuzzleOutcome(
+                        label=f"Event #{num}",
+                        game_mode=tile.game_mode,
+                        challenge_type=tile.challenge_type,
+                        difficulty=tile.difficulty,
+                        goal_text="",
+                        api_command="",
+                        status="SKIPPED",
+                        elapsed_s=0.0,
+                        notes=skip_reason,
+                    )
+                )
             continue
         targets.append(num)
-    return targets
+    return targets, skipped
 
 
 def main() -> None:
@@ -234,7 +258,14 @@ def main() -> None:
 
         _ensure_on_event_list(ui, logger=logger)
         initial_tiles = ui.read_event_challenges()
-        targets = _filter_event_tiles(initial_tiles, args, only_nums, config, logger)
+        tile_by_num = {
+            (t.label_number if t.label_number is not None else t.index + 1): t
+            for t in initial_tiles
+        }
+        targets, skipped_outcomes = _filter_event_tiles(
+            initial_tiles, args, only_nums, config, logger
+        )
+        outcomes.extend(skipped_outcomes)
         if args.max_challenges is not None:
             targets = targets[: max(args.max_challenges, 0)]
 
@@ -246,16 +277,50 @@ def main() -> None:
             for challenge_num in targets:
                 logger.divider("-")
                 logger.log(f"Event #{challenge_num}: selecting tile and clicking PLAY!...")
-                tile, post_play_state = _select_and_play_event_tile(
-                    ui,
-                    challenge_num,
-                    logger=logger,
-                )
+                puzzle_started = time.monotonic()
+                try:
+                    tile, post_play_state = _select_and_play_event_tile(
+                        ui,
+                        challenge_num,
+                        logger=logger,
+                    )
+                except SolitaireUIError as exc:
+                    fallback = tile_by_num.get(challenge_num)
+                    status = "TIMED_OUT" if "timed out" in str(exc).lower() else "FAILED_TO_OPEN"
+                    outcomes.append(
+                        PuzzleOutcome(
+                            label=f"Event #{challenge_num}",
+                            game_mode=fallback.game_mode if fallback else "",
+                            challenge_type=fallback.challenge_type if fallback else "",
+                            difficulty=fallback.difficulty if fallback else "",
+                            goal_text="",
+                            api_command="",
+                            status=status,
+                            elapsed_s=time.monotonic() - puzzle_started,
+                            notes=str(exc),
+                            returned_to_hub=False,
+                        )
+                    )
+                    raise
 
                 if post_play_state != ScreenState.CHALLENGE_OBJECTIVE:
                     logger.log(
                         f"Event #{challenge_num}: expected CHALLENGE_OBJECTIVE popup after PLAY!, "
                         f"got {post_play_state.value}. Stopping for inspection."
+                    )
+                    outcomes.append(
+                        PuzzleOutcome(
+                            label=f"Event #{challenge_num}",
+                            game_mode=tile.game_mode,
+                            challenge_type=tile.challenge_type,
+                            difficulty=tile.difficulty,
+                            goal_text="",
+                            api_command="",
+                            status="FAILED_TO_OPEN",
+                            elapsed_s=time.monotonic() - puzzle_started,
+                            notes=f"expected CHALLENGE_OBJECTIVE, got {post_play_state.value}",
+                            returned_to_hub=False,
+                        )
                     )
                     break
 
@@ -268,6 +333,8 @@ def main() -> None:
                     tile_difficulty=tile.difficulty,
                     config=config,
                     logger=logger,
+                    puzzle_started=puzzle_started,
+                    run_started=started,
                 )
                 outcomes.append(outcome)
 
@@ -281,7 +348,7 @@ def main() -> None:
     finally:
         write_run_summary(logger, outcomes, time.monotonic() - started)
         logger.close()
-        
+          
 
 if __name__ == "__main__":
     main()
