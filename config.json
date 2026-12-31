@@ -18,7 +18,7 @@
   "daily_skip_mode_difficulties": {
     "klondike": ["*"],
     "spider": ["*"],
-    "tripeaks": ["easy", "medium", "hard"]
+    "tripeaks": ["*"]
   },
   "wait_timeout": 900.0,
   "line_ending": "\n"
